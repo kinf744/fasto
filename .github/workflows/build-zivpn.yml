@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'zivpn-clone/source/**'
+      - 'sshws/**'
       - '.github/workflows/build-zivpn.yml'
   workflow_dispatch:
 
@@ -58,8 +59,32 @@ jobs:
             /tmp/${{ matrix.out }}
             /tmp/${{ matrix.out }}.sha256
 
+  build-sshws:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - name: Build sshws (Go, asset de release pour l'installateur)
+        working-directory: sshws
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          go vet ./...
+          go build -trimpath -ldflags "-s -w" -o /tmp/sshws .
+          ls -lh /tmp/sshws
+          sha256sum /tmp/sshws > /tmp/sshws.sha256
+          cat /tmp/sshws.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sshws
+          path: |
+            /tmp/sshws
+            /tmp/sshws.sha256
+
   release:
-    needs: [build]
+    needs: [build, build-sshws]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -68,6 +93,10 @@ jobs:
           pattern: zivpn-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: sshws
+          path: dist
       - name: Upload release assets (clobber)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -75,7 +104,7 @@ jobs:
           set -e
           gh release view "$RELEASE_TAG" >/dev/null 2>&1 || \
             gh release create "$RELEASE_TAG" --title "$RELEASE_TAG" --notes "Binaries" || true
-          for f in dist/zivpn dist/zivpn.sha256 dist/zivpn-arm64 dist/zivpn-arm64.sha256; do
+          for f in dist/zivpn dist/zivpn.sha256 dist/zivpn-arm64 dist/zivpn-arm64.sha256 dist/sshws dist/sshws.sha256; do
             gh release upload "$RELEASE_TAG" "$f" --clobber
           done
       - name: Commit prebuilt binaries in repo (zivpn-clone/)

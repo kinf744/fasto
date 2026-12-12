@@ -9,6 +9,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
 	"flag"
@@ -34,6 +35,19 @@ const (
 
 	logDir  = "/var/log/sshws"
 	logFile = "/var/log/sshws/sshws.log"
+
+	// Sniffing de la première requête : on lit JUSQU'À la fin du bloc
+	// d'en-têtes HTTP (\r\n\r\n ou \n\n) au lieu d'un seul Read().
+	// L'ancien Read unique (4096 o) cassait les payloads fragmentés
+	// ([split]/[delay] des clients : la ligne « Upgrade: websocket »
+	// arrivait après le premier paquet → mauvaise classification
+	// 200 au lieu de 101, en-têtes restants balancés tels quels sur
+	// SSH), perdait les octets pipelinés après les en-têtes dans le
+	// même paquet, et ne tolérait aucun préfixe parasite avant la
+	// requête (token en première ligne vu dans les logs clients
+	// juste avant la ligne de statut).
+	sniffTimeout = 8 * time.Second
+	sniffMax     = 16 * 1024
 )
 
 // =====================
@@ -119,49 +133,114 @@ WantedBy=multi-user.target
 }
 
 // =====================
-// WebSocket RAW (OPTIMISÉ)
+// Sniffing première requête
 // =====================
-func handleWebSocket(c net.Conn, first []byte, target string) {
-	tuneTCP(c)
 
-	key := ""
-	sc := bufio.NewScanner(strings.NewReader(string(first)))
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(strings.ToLower(line), "sec-websocket-key:") {
-			key = strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+var httpMethods = []string{"GET ", "POST ", "CONNECT ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH "}
+
+// methodOffset cherche le début d'une requête HTTP (méthode) dans b.
+// Retourne -1 si aucun. Tolère un préfixe parasite (ex. ligne token)
+// avant la requête : la méthode peut commencer après un '\n'.
+func methodOffset(b []byte) int {
+	s := strings.ToUpper(string(b))
+	for _, m := range httpMethods {
+		if strings.HasPrefix(s, m) {
+			return 0
+		}
+	}
+	best := -1
+	for _, m := range httpMethods {
+		if i := strings.Index(s, "\n"+m); i >= 0 && (best < 0 || i+1 < best) {
+			best = i + 1
+		}
+	}
+	return best
+}
+
+// headerEnd retourne l'index juste après le terminateur d'en-têtes
+// (\r\n\r\n ou \n\n), ou -1 si le bloc n'est pas encore complet.
+func headerEnd(b []byte) int {
+	if i := bytes.Index(b, []byte("\r\n\r\n")); i >= 0 {
+		return i + 4
+	}
+	if i := bytes.Index(b, []byte("\n\n")); i >= 0 {
+		return i + 2
+	}
+	return -1
+}
+
+// readFirstBlock lit jusqu'à la fin du bloc d'en-têtes HTTP (ou
+// timeout / EOF / plafond), EN CONSERVANT les octets éventuellement
+// déjà présents après les en-têtes (pipelinés) : l'appelant les
+// retransmettra à la cible. Un préfixe "SSH-" (client SSH direct)
+// stoppe la lecture immédiatement.
+func readFirstBlock(c net.Conn) []byte {
+	_ = c.SetReadDeadline(time.Now().Add(sniffTimeout))
+	defer c.SetReadDeadline(time.Time{})
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 1024)
+	for len(buf) < sniffMax {
+		n, err := c.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			if headerEnd(buf) >= 0 || bytes.HasPrefix(buf, []byte("SSH-")) {
+				break
+			}
+		}
+		if err != nil {
 			break
 		}
 	}
-	if key == "" {
-		key = "dGhlIHNhbXBsZSBub25jZQ=="
+	return buf
+}
+
+func wsKey(header []byte) string {
+	sc := bufio.NewScanner(bytes.NewReader(header))
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(strings.ToLower(line), "sec-websocket-key:") {
+			return strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
+		}
 	}
-
-	resp := "HTTP/1.1 101 KIGHMU_KIAJE\r\n" +
-		"Upgrade: websocket\r\n" +
-		"Connection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: " + acceptKey(key) + "\r\n\r\n"
-
-	c.Write([]byte(resp))
-
-	r, err := net.Dial("tcp", target)
-	if err != nil {
-		c.Close()
-		return
-	}
-	tuneTCP(r)
-
-	go fastPipe(r, c)
-	go fastPipe(c, r)
+	return "dGhlIHNhbXBsZSBub25jZQ=="
 }
 
 // =====================
-// TCP RAW Injector (OPTIMISÉ)
+// Connexion client entrante
 // =====================
-func handleTCP(c net.Conn, target string) {
+func handleConn(c net.Conn, target string) {
 	tuneTCP(c)
 
-	c.Write([]byte("HTTP/1.1 200 OK KIGHMU_KIAJE\r\n\r\n"))
+	first := readFirstBlock(c)
+	if len(first) == 0 {
+		c.Close()
+		return
+	}
+
+	end := headerEnd(first)
+	// Recherche de la méthode limitée au bloc d'en-têtes si présent,
+	// sinon sur tout le buffer lu.
+	search := first
+	if end >= 0 {
+		search = first[:end]
+	}
+	start := methodOffset(search)
+
+	var header, leftover []byte
+	isSSH := bytes.HasPrefix(bytes.TrimLeft(first, "\r\n"), []byte("SSH-"))
+	if end >= 0 && start >= 0 {
+		header = first[start:end]
+		leftover = first[end:]
+		if start > 0 {
+			log.Printf("[WS] préfixe parasite ignoré (%d octets avant la requête)", start)
+		}
+	} else {
+		// Pas d'en-têtes HTTP complets : tout est retransmis tel quel
+		// (client SSH direct, ou requête sans ligne vide finale).
+		leftover = first
+	}
+
+	isWS := header != nil && strings.Contains(strings.ToLower(string(header)), "upgrade: websocket")
 
 	r, err := net.Dial("tcp", target)
 	if err != nil {
@@ -169,6 +248,27 @@ func handleTCP(c net.Conn, target string) {
 		return
 	}
 	tuneTCP(r)
+
+	switch {
+	case isWS:
+		log.Println("[WS]", c.RemoteAddr())
+		resp := "HTTP/1.1 101 KIGHMU_KIAJE\r\n" +
+			"Upgrade: websocket\r\n" +
+			"Connection: Upgrade\r\n" +
+			"Sec-WebSocket-Accept: " + acceptKey(wsKey(header)) + "\r\n\r\n"
+		c.Write([]byte(resp))
+	case isSSH:
+		// Client SSH direct : aucun en-tête HTTP, pipe pur.
+		log.Println("[TCP-SSH]", c.RemoteAddr())
+	default:
+		log.Println("[TCP]", c.RemoteAddr())
+		c.Write([]byte("HTTP/1.1 200 OK KIGHMU_KIAJE\r\n\r\n"))
+	}
+
+	// Octets déjà lus après les en-têtes (pipelinés) : ne pas les perdre.
+	if len(leftover) > 0 {
+		r.Write(leftover)
+	}
 
 	go fastPipe(r, c)
 	go fastPipe(c, r)
@@ -202,24 +302,6 @@ func main() {
 		if err != nil {
 			continue
 		}
-
-		go func(c net.Conn) {
-			buf := make([]byte, 4096)
-			n, err := c.Read(buf)
-			if err != nil {
-				c.Close()
-				return
-			}
-
-			data := strings.ToLower(string(buf[:n]))
-
-			if strings.Contains(data, "upgrade: websocket") {
-				log.Println("[WS]", c.RemoteAddr())
-				handleWebSocket(c, buf[:n], target)
-			} else {
-				log.Println("[TCP]", c.RemoteAddr())
-				handleTCP(c, target)
-			}
-		}(client)
+		go handleConn(client, target)
 	}
 }

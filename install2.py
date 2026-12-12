@@ -2181,6 +2181,69 @@ def _cert_status(cert_file, domain, min_valid_days=7):
     exp = sh(f"openssl x509 -in {p} -enddate -noout 2>/dev/null | cut -d= -f2")
     return True, exp
 
+def _port80_holders():
+    """Liste [(pid, unité systemd ou '')] des processus écoutant sur TCP :80."""
+    out = sh("ss -tlnp 2>/dev/null | grep -E ':80 ' || true")
+    holders, seen = [], set()
+    for m in re.finditer(r"pid=(\d+)", out):
+        pid = m.group(1)
+        if pid in seen: continue
+        seen.add(pid)
+        unit = ""
+        try:
+            cg = Path(f"/proc/{pid}/cgroup").read_text()
+            mm = re.search(r"([A-Za-z0-9_.@-]+\.service)", cg)
+            if mm: unit = mm.group(1)
+        except Exception: pass
+        if not unit:
+            comm = sh(f"ps -o comm= -p {pid} 2>/dev/null").strip()
+            if comm:
+                for cand in (f"{comm}.service", comm):
+                    if sh(f"systemctl cat {cand} >/dev/null 2>&1 && echo y") == "y":
+                        unit = cand if cand.endswith(".service") else cand + ".service"; break
+        holders.append((pid, unit))
+    return holders
+
+def _port80_acquire():
+    """Libère le port 80 le temps d'une opération qui en a besoin (validation
+    ACME standalone/webroot, installation d'un service sur un autre port…) :
+    arrête temporairement les services qui le tiennent (sshws, nginx,
+    haproxy…), termine les processus sans unité. Retourne la liste des
+    unités arrêtées, à relancer via _port80_release() — à appeler dans un
+    try/finally pour garantir la relance même en cas d'échec."""
+    stopped = []
+    try:
+        holders = _port80_holders()
+    except Exception:
+        return stopped
+    for pid, unit in holders:
+        if unit and unit not in stopped and sh(f"systemctl is-active {unit} 2>/dev/null") == "active":
+            print(f" {C['YELLOW']}⚠ Port 80 occupé par {unit} — arrêt temporaire (relancé automatiquement ensuite).{C['RST']}")
+            sh(f"systemctl stop {unit} 2>/dev/null || true")
+            stopped.append(unit)
+    for pid, unit in holders:
+        if not unit and Path(f"/proc/{pid}").exists():
+            print(f" {C['YELLOW']}⚠ Port 80 tenu par le processus {pid} (sans service systemd) — arrêt temporaire.{C['RST']}")
+            sh(f"kill -TERM {pid} 2>/dev/null || true")
+    for _ in range(25):
+        if not _port80_holders(): break
+        time.sleep(0.2)
+    for pid, unit in holders:
+        if not unit and Path(f"/proc/{pid}").exists():
+            sh(f"kill -KILL {pid} 2>/dev/null || true")
+    return stopped
+
+def _port80_release(stopped):
+    """Relance les services arrêtés par _port80_acquire (ordre inverse) et
+    attend que le port 80 soit de nouveau lié par son service d'origine."""
+    for unit in reversed(stopped or []):
+        sh(f"systemctl start {unit} 2>/dev/null || systemctl restart {unit} 2>/dev/null || true")
+    if stopped:
+        for _ in range(50):
+            if _port80_holders(): break
+            time.sleep(0.3)
+        print(f" {C['GREEN']}✔ Services du port 80 relancés : {', '.join(stopped)}{C['RST']}")
+
 def _acme_cert(domain, cert_dir):
     fullchain = Path(cert_dir) / "fullchain.pem"
     privkey = Path(cert_dir) / "privkey.pem"
@@ -2193,7 +2256,9 @@ def _acme_cert(domain, cert_dir):
     print(f" {C['YELLOW']}► Génération certificat Let's Encrypt pour {domain}...{C['RST']}")
     Path(cert_dir).mkdir(parents=True, exist_ok=True)
     sh("command -v acme.sh >/dev/null || curl -fsSL https://get.acme.sh | sh 2>/dev/null || true")
-    sh("systemctl stop sshws 2>/dev/null || true")
+    # Port 80 libre le temps de la validation ACME, quel que soit son détenteur
+    # (sshws, nginx, haproxy…) — relance garantie en fin, succès ou échec.
+    stopped80 = _port80_acquire()
     acme = sh("which acme.sh 2>/dev/null || echo ~/.acme.sh/acme.sh")
     acme = acme.strip() or "/root/.acme.sh/acme.sh"
     cmd = f"{acme} --issue --standalone -d {domain} --keylength ec-256 --server letsencrypt --email {_ACME_EMAIL} --force 2>&1"
@@ -2202,12 +2267,11 @@ def _acme_cert(domain, cert_dir):
         reloadcmd = f"cat {fullchain} {privkey} > /etc/xray/xray.pem && cat {fullchain} {privkey} > /etc/haproxy/panel.pem && chmod 600 /etc/xray/xray.pem /etc/haproxy/panel.pem && systemctl reload haproxy"
         sh(f"{acme} --installcert -d {domain} --fullchainpath {fullchain} --keypath {privkey} --reloadcmd '{reloadcmd}' --force 2>/dev/null || true")
     ok, detail = _cert_status(fullchain, domain)
+    _port80_release(stopped80)
     if ok and privkey.exists():
         print(f" {C['GREEN']}✔ Certificat TLS valide créé (expire: {detail}).{C['RST']}")
-        sh("systemctl start sshws 2>/dev/null || true")
         return True
     print(f" {C['RED']}✗ Échec ACME ({detail}) — certificat auto-signé utilisé.{C['RST']}")
-    sh("systemctl start sshws 2>/dev/null || true")
     return False
 
 def install_badvpn():
@@ -4448,7 +4512,7 @@ require('./node_modules/dotenv').config({ path: require('path').join(__dirname, 
   if (!b.compareSync(pass, hash)) throw new Error('Verification bcrypt echouee');
   const db = await m.createConnection({ host: process.env.DB_HOST || '127.0.0.1',
     user: process.env.DB_USER, password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME, connectTimeout: 8000 });
+    database: process.env.DB_NAME, connectTimeout: 8000, allowPublicKeyRetrieval: true });
   let name = user;
   if (mode === 'reset') {
     const [rows] = await db.execute('SELECT id, username FROM admins ORDER BY id LIMIT 1');
@@ -4510,10 +4574,19 @@ def _pw_apt_update():
 
 def _pw_apt(*pkgs):
     env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    # VPS vierge / installation précédente coupée : un dpkg interrompu bloque
+    # tout install ultérieur. Réparation silencieuse avant de continuer.
+    _pw_run(["dpkg", "--configure", "-a"], timeout=180, env=env)
+    updated = False
     for _ in range(4):
         rc, out = _pw_run(["apt-get", "install", "-y", "-qq", *pkgs], timeout=900, env=env)
         if rc == 0: return True
         if "lock" in out.lower(): time.sleep(10); continue
+        if not updated:
+            # Listes absentes/périmées (image cloud fraîche) : forcer un
+            # apt-get update puis réessayer, au lieu d'abandonner.
+            updated = True
+            _pw_run(["apt-get", "update", "-qq"], timeout=600, env=env); continue
         break
     return False
 
@@ -4716,9 +4789,11 @@ def _pw_ensure_mysql():
     if not _pw_db_ready():
         if sh("command -v mysqld 2>/dev/null || command -v mariadbd 2>/dev/null") == "":
             if not _pw_apt("mysql-server") and not _pw_apt("mariadb-server"): return False
+            svc = _pw_db_service()  # re-détecter : l'unité peut être mariadb, pas mysql
         _pw_mysql_native_auth(); _pw_mysql_lowmem_tune()
         sh(f"systemctl enable --now {svc} 2>/dev/null || true")
-        for _ in range(30):
+        sh(f"service {svc} start 2>/dev/null || true")
+        for _ in range(90):
             if _pw_db_ready(): return True
             time.sleep(1)
         return False
@@ -4727,7 +4802,7 @@ def _pw_ensure_mysql():
     changed = _pw_mysql_lowmem_tune() or changed
     if changed:
         sh(f"systemctl restart {svc} 2>/dev/null || systemctl enable --now {svc} 2>/dev/null || true")
-        for _ in range(30):
+        for _ in range(90):
             if _pw_db_ready(): return True
             time.sleep(1)
         return False
@@ -4738,13 +4813,38 @@ def _pw_node_major():
     m = re.match(r"v(\d+)", out.strip())
     return int(m.group(1)) if rc == 0 and m else 0
 
+def _pw_node_tarball():
+    """Dernier recours VPS vierge : binaire officiel nodejs.org dans
+    /opt/node20 (+ liens /usr/local/bin), quand NodeSource et apt échouent
+    ou livrent un Node < 18 / un npm cassé. npm est celui livré avec Node."""
+    import platform
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine().lower())
+    if not arch: return False
+    ver = "v20.19.5"
+    url = f"https://nodejs.org/dist/{ver}/node-{ver}-linux-{arch}.tar.gz"
+    dest = Path("/opt/node20")
+    sh(f"curl -fsSL {url} -o /tmp/node20.tar.gz 2>/dev/null && rm -rf {dest} && mkdir -p {dest} && tar -xzf /tmp/node20.tar.gz -C {dest} --strip-components=1", timeout=600)
+    for name in ("node", "npm", "npx", "corepack"):
+        src = dest / "bin" / name
+        if not src.exists(): continue
+        try: os.chmod(src, 0o755)
+        except Exception: pass
+        link = Path("/usr/local/bin") / name
+        try:
+            if link.is_symlink() or link.exists(): link.unlink()
+            link.symlink_to(src)
+        except Exception: pass
+    return _pw_node_major() >= 18
+
 def _pw_ensure_node():
     if _pw_node_major() < 18:
         sh("curl -fsSL https://deb.nodesource.com/setup_20.x | bash - >/dev/null 2>&1", timeout=600)
         _pw_apt("nodejs")
-    if _pw_node_major() >= 18 and sh("command -v npm 2>/dev/null") == "":
+    if _pw_node_major() >= 18 and _pw_run(["npm", "-v"], timeout=30)[0] != 0:
         _pw_apt("npm")
-    return _pw_node_major() >= 18 and sh("command -v npm 2>/dev/null") != ""
+    if _pw_node_major() < 18 or _pw_run(["npm", "-v"], timeout=30)[0] != 0:
+        _pw_node_tarball()
+    return _pw_node_major() >= 18 and _pw_run(["npm", "-v"], timeout=30)[0] == 0
 
 def _pw_say(silent, msg):
     if not silent: print(msg)
@@ -4792,8 +4892,9 @@ def _pw_issue_cert(domain, crt, key):
     if not Path(acme).exists(): return False
     Path(crt).parent.mkdir(parents=True, exist_ok=True)
     Path(key).parent.mkdir(parents=True, exist_ok=True)
-    was_ws = sh("systemctl is-active sshws 2>/dev/null") == "active"
-    if was_ws: sh("systemctl stop sshws 2>/dev/null || true")
+    # Port 80 libre le temps de la validation ACME, quel que soit son détenteur
+    # — relance garantie dans le finally, succès ou échec.
+    stopped80 = _port80_acquire()
     srv = None
     try:
         print(f" {C['YELLOW']}► Génération certificat Let's Encrypt pour {domain} (standalone)...{C['RST']}")
@@ -4824,9 +4925,21 @@ def _pw_issue_cert(domain, crt, key):
         if srv:
             try: srv.terminate()
             except Exception: pass
-        if was_ws: sh("systemctl start sshws 2>/dev/null || true")
+        _port80_release(stopped80)
     ok, _ = _cert_status(crt, domain)
     return ok and Path(key).exists()
+
+def _pw_domain_resolves(domain):
+    """True si le domaine se résout (au moins un enregistrement). Sur un VPS
+    vierge, un domaine pas encore pointé ferait échouer puis attendre ~8 min
+    deux tentatives Let's Encrypt : on bascule alors directement en
+    auto-signé au lieu de perdre du temps et risquer l'abandon."""
+    try:
+        import socket
+        socket.getaddrinfo(domain, 80, proto=socket.IPPROTO_TCP)
+        return True
+    except Exception:
+        return False
 
 def _pw_pick_cert(domain):
     """Retourne (crt, key, selfsigned) ou None."""
@@ -4842,20 +4955,29 @@ def _pw_pick_cert(domain):
     if ok and key.exists():
         print(f" {C['GREEN']}✔ Certificat panel valide réutilisé (expire: {d}).{C['RST']}")
         return str(crt), str(key), False
-    if _pw_issue_cert(domain, crt, key):
+    if _pw_domain_resolves(domain) and _pw_issue_cert(domain, crt, key):
         print(f" {C['GREEN']}✔ Certificat Let's Encrypt créé.{C['RST']}")
         return str(crt), str(key), False
-    print(f" {C['YELLOW']}⚠ Échec Let's Encrypt (DNS A/AAAA de {domain} → ce VPS ? port 80 libre ?) — certificat auto-signé.{C['RST']}")
+    if not _pw_domain_resolves(domain):
+        print(f" {C['YELLOW']}⚠ {domain} ne se résout pas encore (DNS pas propagé ?) — certificat auto-signé immédiat, sans tentative Let's Encrypt.{C['RST']}")
+    else:
+        print(f" {C['YELLOW']}⚠ Échec Let's Encrypt (port 80 libre ? domaine → ce VPS ?) — certificat auto-signé.{C['RST']}")
+    if sh("command -v openssl 2>/dev/null") == "":
+        _pw_apt("openssl")
     sc, sk = PW_TLS_DIR / "selfsigned.crt", PW_TLS_DIR / "selfsigned.key"
     if _openssl_selfsigned(str(sk), str(sc), domain):
         return str(sc), str(sk), True
     return None
 
 def _pw_firewall(tls):
-    ports = f"{PW_HTTP_PORT}, {PW_TLS_PORT}" if tls else str(PW_HTTP_PORT)
-    _deploy_nft(PW_NFT, f"table inet {PW_NFT} {{ chain input {{ type filter hook input priority 0; policy accept; tcp dport {{ {ports} }} accept; }}; }}")
-    if sh("command -v ufw 2>/dev/null") and "Status: active" in sh("ufw status 2>/dev/null"):
-        for p in ports.replace(" ", "").split(","): _pw_run(["ufw", "allow", f"{p}/tcp"])
+    """Best-effort : nftables absent ou en échec ne bloque jamais le panel."""
+    try:
+        ports = f"{PW_HTTP_PORT}, {PW_TLS_PORT}" if tls else str(PW_HTTP_PORT)
+        _deploy_nft(PW_NFT, f"table inet {PW_NFT} {{ chain input {{ type filter hook input priority 0; policy accept; tcp dport {{ {ports} }} accept; }}; }}")
+        if sh("command -v ufw 2>/dev/null") and "Status: active" in sh("ufw status 2>/dev/null"):
+            for p in ports.replace(" ", "").split(","): _pw_run(["ufw", "allow", f"{p}/tcp"])
+    except Exception:
+        pass
 
 def _pw_panel_permissions():
     """Propriétaires/permission du panel non-privilégié : groupe kighmu-panel
@@ -4884,26 +5006,96 @@ def _pw_panel_permissions():
     if USERDIR.exists():
         sh("chgrp kighmu-panel /etc/kighmu/users 2>/dev/null || true")
         sh("chmod 2770 /etc/kighmu/users 2>/dev/null || true")
+        # Les métas créées par le panneau terminal sont en 600 root : le panel
+        # ne peut pas les RELIRE (created/limit/clés annexes perdus au resync).
+        # Groupe panel + 660 sur chaque fichier : lecture panel, écriture terminal (root) inchangée.
+        for _mf in USERDIR.iterdir():
+            if _mf.is_file():
+                sh(f"chgrp kighmu-panel {_mf} 2>/dev/null || true")
+                sh(f"chmod 0660 {_mf} 2>/dev/null || true")
     sh(f"touch {PW_LOG} 2>/dev/null || true")
     sh(f"chown kighmu-panel:kighmu-panel {PW_LOG} 2>/dev/null || true")
     sh(f"chmod 0640 {PW_LOG} 2>/dev/null || true")
 
 def _pw_fail2ban():
-    """fail2ban : jails sshd + échecs d'auth panel (nginx access.log)."""
+    """fail2ban : jails sshd + échecs d'auth panel (nginx access.log).
+    Best-effort : un échec ici ne doit JAMAIS compromettre le panel."""
     try:
         if not _pw_apt("fail2ban"): return
     except Exception:
         return
-    _pw_write("/etc/fail2ban/filter.d/panel-auth.conf",
-              "[Definition]\n"
-              "failregex = ^<HOST> - - \\[.*\\] \"(POST|GET) /api/auth/[^\\\"]*\" 401 .*\n"
-              "ignoreregex =\n", 0o644)
-    _pw_write("/etc/fail2ban/jail.d/kighmu-panel.conf",
-              "[DEFAULT]\nignoreip = 127.0.0.1/8 ::1\nbantime = 1h\nfindtime = 10m\n"
-              "[sshd]\nenabled = true\nmaxretry = 5\n"
-              "[panel-auth]\nenabled = true\nfilter = panel-auth\nlogpath = /var/log/nginx/access.log\nmaxretry = 10\n", 0o644)
-    sh("systemctl enable fail2ban 2>/dev/null || true")
-    sh("systemctl restart fail2ban 2>/dev/null || systemctl start fail2ban 2>/dev/null || true")
+    try:
+        _pw_write("/etc/fail2ban/filter.d/panel-auth.conf",
+                  "[Definition]\n"
+                  "failregex = ^<HOST> - - \\[.*\\] \"(POST|GET) /api/auth/[^\\\"]*\" 401 .*\n"
+                  "ignoreregex =\n", 0o644)
+        _pw_write("/etc/fail2ban/jail.d/kighmu-panel.conf",
+                  "[DEFAULT]\nignoreip = 127.0.0.1/8 ::1\nbantime = 1h\nfindtime = 10m\n"
+                  "[sshd]\nenabled = true\nmaxretry = 5\n"
+                  "[panel-auth]\nenabled = true\nfilter = panel-auth\nlogpath = /var/log/nginx/access.log\nmaxretry = 10\n", 0o644)
+        sh("systemctl enable fail2ban 2>/dev/null || true")
+        sh("systemctl restart fail2ban 2>/dev/null || systemctl start fail2ban 2>/dev/null || true")
+    except Exception:
+        pass
+
+def _pw_fix_port80_conflict():
+    """VPS où le terminal est déjà installé : le binaire sshws écoute
+    directement sur :80 ET un site nginx (ex. sshws-ws) déclare aussi
+    `listen 80`. Le master nginx échoue alors au bind et ne démarre jamais
+    — le panel (8585/8587) devient inaccessible. Si :80 est tenu par un
+    processus non-nginx, on désactive ces sites nginx concurrents
+    (lien déplacé dans /etc/nginx/disabled-by-kighmu-panel/, réversible)."""
+    holders = sh("ss -tlnp 2>/dev/null | grep -E ':80 ' || true")
+    if not holders or "nginx" in holders: return
+    enabled = Path("/etc/nginx/sites-enabled")
+    if not enabled.is_dir(): return
+    for link in sorted(enabled.glob("*")):
+        if "kighmu-webpanel" in link.name or link.name.endswith(".off-kighmu-panel"): continue
+        try: txt = link.resolve().read_text()
+        except Exception: continue
+        if re.search(r"listen\s+(\[::\]:)?80\b", txt):
+            try:
+                # Hors de sites-enabled/ : nginx charge TOUS les fichiers du
+                # dossier, un simple renommage sur place ne désactive rien.
+                dest_dir = Path("/etc/nginx/disabled-by-kighmu-panel")
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                link.rename(dest_dir / link.name)
+                print(f" {C['YELLOW']}⚠ Site nginx « {link.name} » désactivé (conflit :80 avec sshws) : déplacé dans /etc/nginx/disabled-by-kighmu-panel/{C['RST']}")
+            except Exception:
+                pass
+
+def _pw_tls_renew_setup(domain, crt, key):
+    """Renouvellement automatique du certificat TLS du panel, en cron quotidien :
+    1) `acme.sh --cron` renouvelle les certificats échus (ses reloadcmd
+       enregistrés — nginx pour le panel, haproxy/xray — tournent aussi),
+    2) si le certificat servi par nginx est une COPIE (panel-tls/fullchain.pem
+       ou /etc/xray/fullchain.pem), il est re-synchronisé depuis le dépôt
+       acme.sh dès qu'il diffère,
+    3) nginx est reloadé pour prendre le nouveau certificat sans coupure.
+    Best-effort : un échec ici ne doit jamais casser la configuration web."""
+    try:
+        sync = ""
+        if Path(crt).name == "fullchain.pem":
+            sync = ('for cand in "/root/.acme.sh/__DOMAIN___ecc" "/root/.acme.sh/__DOMAIN__"; do\n'
+                    '  if [ -f "$cand/fullchain.cer" ] && [ -f "$cand/__DOMAIN__.key" ]; then\n'
+                    '    if ! cmp -s "$cand/fullchain.cer" "$CRT" 2>/dev/null; then\n'
+                    '      cp "$cand/fullchain.cer" "$CRT" 2>/dev/null && cp "$cand/__DOMAIN__.key" "$KEY" 2>/dev/null && chmod 600 "$KEY" 2>/dev/null && chmod 644 "$CRT" 2>/dev/null\n'
+                    '    fi\n'
+                    '    break\n'
+                    '  fi\n'
+                    'done\n')
+        script = ("#!/bin/bash\n"
+                  f"# Renouvellement auto TLS panel web {domain} — généré par kighmu, ne pas éditer\n"
+                  "ACME=/root/.acme.sh/acme.sh\n"
+                  "[ -x \"$ACME\" ] && \"$ACME\" --cron >/dev/null 2>&1\n"
+                  f"CRT=\"{crt}\"; KEY=\"{key}\"\n"
+                  + sync.replace("__DOMAIN__", domain)
+                  + "systemctl reload nginx >/dev/null 2>&1 || systemctl restart nginx >/dev/null 2>&1\n"
+                  "exit 0\n")
+        _pw_write("/usr/local/bin/kighmu-tls-renew.sh", script, 0o755)
+        _pw_cron_add(f"23 4 * * * /usr/local/bin/kighmu-tls-renew.sh >> /var/log/kighmu-tls-renew.log 2>&1 {PW_CRON_MARK}")
+    except Exception as e:
+        print(f" {C['YELLOW']}⚠ Cron de renouvellement TLS non installé : {e}{C['RST']}")
 
 def _pw_configure_web(tls, domain):
     """Écrit la conf nginx + pare-feu. Retourne (ok, url)."""
@@ -4916,7 +5108,9 @@ def _pw_configure_web(tls, domain):
             print(f" {C['YELLOW']}⚠ Aucun certificat possible — bascule en HTTP.{C['RST']}")
             tls = False
         else:
-            crt, key, _ = picked
+            crt, key, _ss = picked
+            if _ss:
+                print(f" {C['YELLOW']}⚠ Certificat auto-signé pour {domain} : le navigateur affichera un avertissement. Pointez le DNS vers ce VPS puis relancez « Modifier domaine/TLS » pour obtenir un vrai certificat.{C['RST']}")
     old = conf_av.read_text() if conf_av.exists() else None
     conf_av.parent.mkdir(parents=True, exist_ok=True); conf_en.parent.mkdir(parents=True, exist_ok=True)
     conf_av.write_text(_pw_nginx_conf(tls, domain, crt, key))
@@ -4924,6 +5118,7 @@ def _pw_configure_web(tls, domain):
               "limit_req_zone $binary_remote_addr zone=panel_auth:10m rate=10r/m;\n", 0o644)
     if conf_en.is_symlink() or conf_en.exists(): conf_en.unlink()
     conf_en.symlink_to(conf_av)
+    _pw_fix_port80_conflict()
     rc, out = _pw_run(["nginx", "-t"])
     if rc != 0:
         print(f" {C['RED']}✗ Configuration nginx invalide :{C['RST']}\n{out.strip()}")
@@ -4942,7 +5137,9 @@ def _pw_configure_web(tls, domain):
     _pw_firewall(tls)
     _pw_fail2ban()
     if tls:
-        _pw_cron_add(f"0 4 * * * systemctl reload nginx >/dev/null 2>&1 {PW_CRON_MARK}")
+        # Ancien simple reload quotidien remplacé par le vrai renouvellement
+        _pw_cron_remove("0 4 * * * systemctl reload nginx")
+        _pw_tls_renew_setup(domain, crt, key)
     else:
         _pw_cron_remove(PW_CRON_MARK)
     url = f"https://{domain}:{PW_TLS_PORT}" if tls else f"http://{domain}:{PW_HTTP_PORT}"
@@ -5030,6 +5227,13 @@ def install_panel_web():
         admin_u, admin_p = _pw_ask_admin()
     elif input(f" {C['YELLOW']}►{C['RST']} Réinitialiser aussi le compte admin ? [y/N] : ").strip().lower() == "y":
         admin_u, admin_p = _pw_ask_admin()
+    if repair and not admin_u:
+        # Installation interrompue avant l'étape admin (ou base recréée) :
+        # sans aucun compte admin, le panel installé serait inutilisable.
+        _cnt, _out = _pw_run(["mysql", "-N", "-s", PW_DB_NAME, "-e", "SELECT COUNT(*) FROM admins"])
+        if _cnt != 0 or _out.strip() in ("", "0"):
+            print(f" {C['YELLOW']}⚠ Aucun compte admin détecté — saisie obligatoire.{C['RST']}")
+            admin_u, admin_p = _pw_ask_admin()
     print(f"\n {C['WHITE']}Récapitulatif :{C['RST']} {'HTTPS' if tls else 'HTTP'} · {domain} · ports {PW_TLS_PORT if tls else PW_HTTP_PORT}"
           + (f" · admin {admin_u}" if admin_u else ""))
     if input(f" {C['RED']}► Tapez 'yes' pour lancer l'installation :{C['RST']} ").strip().lower() != "yes":
@@ -5062,13 +5266,18 @@ def install_panel_web():
     sql = (f"CREATE DATABASE IF NOT EXISTS {PW_DB_NAME} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n"
            f"CREATE USER IF NOT EXISTS '{PW_DB_USER}'@'localhost' IDENTIFIED WITH caching_sha2_password BY '{db_pass}';\n"
            f"ALTER USER '{PW_DB_USER}'@'localhost' IDENTIFIED WITH caching_sha2_password BY '{db_pass}';\n")
-    for _t in ("admins", "resellers", "clients", "usage_stats", "monthly_totals", "login_attempts", "sessions"):
-        sql += f"GRANT SELECT,INSERT,UPDATE,DELETE ON {PW_DB_NAME}.{_t} TO '{PW_DB_USER}'@'localhost';\n"
-    sql += f"GRANT SELECT,INSERT ON {PW_DB_NAME}.activity_logs TO '{PW_DB_USER}'@'localhost'; FLUSH PRIVILEGES;\n"
     rc, out = _pw_run(["mysql"], inp=sql)
     if rc != 0: return fail(f"Création base/utilisateur : {out.strip()[-200:]}")
+    # Schéma AVANT les grants par table : sur une base vierge, un GRANT sur
+    # une table inexistante échoue (ERROR 1146) et avorte toute l'installation.
     rc, out = _pw_run(["mysql", PW_DB_NAME], inp=panel_asset("schema.sql"))
     if rc != 0: return fail(f"Import schema.sql : {out.strip()[-200:]}")
+    grants = ""
+    for _t in ("admins", "resellers", "clients", "usage_stats", "monthly_totals", "login_attempts", "sessions"):
+        grants += f"GRANT SELECT,INSERT,UPDATE,DELETE ON {PW_DB_NAME}.{_t} TO '{PW_DB_USER}'@'localhost';\n"
+    grants += f"GRANT SELECT,INSERT ON {PW_DB_NAME}.activity_logs TO '{PW_DB_USER}'@'localhost'; FLUSH PRIVILEGES;\n"
+    rc, out = _pw_run(["mysql"], inp=grants)
+    if rc != 0: return fail(f"Grants base : {out.strip()[-200:]}")
     print(f"   {C['GREEN']}✔{C['RST']} Base {PW_DB_NAME} + schéma")
 
     step(3, "Déploiement des fichiers")
@@ -5157,7 +5366,7 @@ def install_panel_web():
     sh("systemctl daemon-reload")
     sh(f"systemctl enable {PW_PRIV_SVC} {PW_SERVICE} {PW_BW_SVC} 2>/dev/null || true")
     sh(f"systemctl restart {PW_PRIV_SVC} 2>/dev/null || true")
-    for _ in range(20):
+    for _ in range(50):
         if Path(PW_PRIV_SOCK).exists(): break
         time.sleep(0.3)
     sh(f"systemctl restart {PW_SERVICE} {PW_BW_SVC} 2>/dev/null || true")
@@ -5167,31 +5376,59 @@ def install_panel_web():
     print(f"   {C['GREEN']}✔{C['RST']} Services {PW_SERVICE} + {PW_BW_SVC}, crons trafic/auto-clean")
 
     step(7, "Nginx + TLS + pare-feu")
-    ok, url = _pw_configure_web(tls, domain)
-    if not ok: return fail("Configuration nginx.")
-    tls = url.startswith("https")
+    # Un échec nginx/certificat (DNS pas prêt, port 80 pris, conf invalide…)
+    # ne doit PAS faire échouer une installation par ailleurs complète :
+    # dégradation automatique en HTTP sur IP, le panel reste installé et
+    # l'accès TLS se configure ensuite via « Modifier domaine/TLS ».
+    web_ok, url, degraded = False, "", ""
+    try:
+        web_ok, url = _pw_configure_web(tls, domain)
+    except Exception as e:
+        print(f" {C['YELLOW']}⚠ Configuration web en échec : {e}{C['RST']}")
+        web_ok = False
+    if not web_ok:
+        ip = get_ipv4()
+        print(f" {C['YELLOW']}⚠ Basculement automatique en HTTP sur IP ({ip}:{PW_HTTP_PORT})…{C['RST']}")
+        try:
+            web_ok, url = _pw_configure_web(False, ip)
+        except Exception as e:
+            print(f" {C['YELLOW']}⚠ HTTP sur IP également en échec : {e}{C['RST']}")
+            web_ok = False
+        if web_ok:
+            degraded = f"Mode dégradé HTTP/IP ({url}) : certificat ou domaine indisponible pendant cette installation."
+        tls = False
+    elif tls and url.startswith("http://"):
+        degraded = "Mode HTTP seulement (certificat indisponible) : relancez « Modifier domaine/TLS » une fois le DNS prêt."
 
     step(8, "Vérifications")
     healthy = False
-    for _ in range(20):
+    for _ in range(60):
         if sh(f"curl -s --max-time 3 http://127.0.0.1:{PW_NODE_PORT}/health 2>/dev/null"): healthy = True; break
         time.sleep(1)
     allok = _pw_check(f"Service {PW_SERVICE} actif", sh(f"systemctl is-active {PW_SERVICE} 2>/dev/null") == "active", "→ journalctl -u " + PW_SERVICE)
     allok &= _pw_check(f"Backend répond (127.0.0.1:{PW_NODE_PORT}/health)", healthy, f"→ tail {PW_LOG}")
-    probe = (f"curl -sk --max-time 8 --resolve {domain}:{PW_TLS_PORT}:127.0.0.1 -o /dev/null -w '%{{http_code}}' https://{domain}:{PW_TLS_PORT}/admin"
-             if tls else f"curl -s --max-time 8 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{PW_HTTP_PORT}/admin")
-    allok &= _pw_check("Nginx → /admin (HTTP 200)", sh(probe) == "200")
+    use_tls = url.startswith("https://")
+    if web_ok:
+        probe = (f"curl -sk --max-time 8 --resolve {domain}:{PW_TLS_PORT}:127.0.0.1 -o /dev/null -w '%{{http_code}}' https://{domain}:{PW_TLS_PORT}/admin"
+                 if use_tls else f"curl -s --max-time 8 -o /dev/null -w '%{{http_code}}' http://127.0.0.1:{PW_HTTP_PORT}/admin")
+        allok &= _pw_check("Nginx → /admin (HTTP 200)", sh(probe) == "200")
+        allok &= _pw_check(f"Port {PW_TLS_PORT if use_tls else PW_HTTP_PORT} en écoute", f":{PW_TLS_PORT if use_tls else PW_HTTP_PORT} " in sh("ss -tlnp 2>/dev/null"))
+    else:
+        print(f" {C['YELLOW']}⚠ Nginx non configuré : panel joignable en local sur 127.0.0.1:{PW_NODE_PORT} (tunnel SSH). Relancez « Modifier domaine/TLS » pour rétablir l'accès web.{C['RST']}")
     ss = sh("ss -tlnp 2>/dev/null")
-    allok &= _pw_check(f"Port {PW_TLS_PORT if tls else PW_HTTP_PORT} en écoute", f":{PW_TLS_PORT if tls else PW_HTTP_PORT} " in ss)
     if Path("/etc/systemd/system/sshws.service").exists():
         _pw_check("SSH-WS toujours sur :80", ":80 " in ss and "nginx" not in sh("ss -tlnp 2>/dev/null | grep ':80 '"))
     if Path("/etc/haproxy/haproxy.cfg").exists():
         _pw_check("HAProxy toujours sur :443/:8880", ":443 " in ss or ":8880 " in ss)
     if allok:
         print(f"\n {C['GREEN']}{C['BOLD']}✔ PANEL WEB INSTALLÉ{C['RST']}")
-        print(f" {C['WHITE']}URL admin    :{C['RST']} {C['CYAN']}{url}/admin{C['RST']}")
-        print(f" {C['WHITE']}URL reseller :{C['RST']} {C['CYAN']}{url}/reseller{C['RST']}")
-        if tls: print(f" {C['GRAY']}Via l'IP brute : http://{get_ip()}:{PW_HTTP_PORT}/admin (le HTTPS :{PW_TLS_PORT} exige le domaine, certificat){C['RST']}")
+        if degraded: print(f" {C['YELLOW']}⚠ {degraded}{C['RST']}")
+        if web_ok:
+            print(f" {C['WHITE']}URL admin    :{C['RST']} {C['CYAN']}{url}/admin{C['RST']}")
+            print(f" {C['WHITE']}URL reseller :{C['RST']} {C['CYAN']}{url}/reseller{C['RST']}")
+        else:
+            print(f" {C['WHITE']}Accès local  :{C['RST']} {C['CYAN']}http://127.0.0.1:{PW_NODE_PORT}/admin{C['RST']} {C['GRAY']}(via tunnel SSH, en attendant la config nginx){C['RST']}")
+        if use_tls: print(f" {C['GRAY']}Via l'IP brute : http://{get_ipv4()}:{PW_HTTP_PORT}/admin (le HTTPS :{PW_TLS_PORT} exige le domaine, certificat){C['RST']}")
         if admin_u: print(f" {C['WHITE']}Admin        :{C['RST']} {admin_u}  {C['GRAY']}(mot de passe non ré-affiché){C['RST']}")
         print(f" {C['GRAY']}Logs : journalctl -u {PW_SERVICE} -n 50  |  {PW_LOG}{C['RST']}")
     else:
@@ -5267,7 +5504,7 @@ def uninstall_panel_web(silent=False, drop_db=None):
     if sh("command -v ufw 2>/dev/null") and "Status: active" in sh("ufw status 2>/dev/null"):
         for p in (PW_HTTP_PORT, PW_TLS_PORT): _pw_run(["ufw", "delete", "allow", f"{p}/tcp"])
     sh(f"rm -rf {PW_DIR} {PW_TLS_DIR} /var/lib/kighmu/bandwidth /var/lib/kighmu/ssh-counters 2>/dev/null || true")
-    sh("rm -f /usr/local/bin/kighmu-bandwidth.sh /usr/local/bin/kighmu-auto-clean.sh /usr/local/bin/kighmu-backup.sh /usr/local/bin/init-nftables-kighmu.sh /etc/kighmu/traffic-collect.sh "
+    sh("rm -f /usr/local/bin/kighmu-bandwidth.sh /usr/local/bin/kighmu-auto-clean.sh /usr/local/bin/kighmu-backup.sh /usr/local/bin/kighmu-tls-renew.sh /usr/local/bin/init-nftables-kighmu.sh /etc/kighmu/traffic-collect.sh "
        f"{PW_LOG} /var/log/kighmu-traffic.log /var/log/kighmu-bandwidth.log /var/log/auto-clean.log 2>/dev/null || true")
     if drop_db and sh("command -v mysql 2>/dev/null"):
         # Sauvegarde AVANT destruction : dump horodaté conservé dans /root (0600 session).
