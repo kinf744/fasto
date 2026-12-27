@@ -634,6 +634,8 @@ def create_user(proto, user, days, passwd="", limit="1", quota="0"):
             return 4
         write_meta(user, "hysteria", exp, "", passwd, "", quota)
         hysteria_apply()
+    elif proto in ("openvptcp","openvpnudp"):
+        write_meta(user, proto, exp, "", "", "", quota)
     elif proto in ("ss","shadowsocks","shadow"):
         passwd = passwd or gen_pass(16)
         if not XRAY_USERS.exists(): XRAY_USERS.write_text('{"vmess":[],"vless":[],"trojan":[],"shadow":[]}')
@@ -1733,6 +1735,8 @@ def _deploy_nat_catchall():
         exclude.append("6000-19999")
     if sh("command -v falconserver 2>/dev/null") != "" or Path("/etc/falcon").exists():
         exclude.append("1194")
+    if Path("/etc/openvpn/openvpnudp.conf").exists():
+        exclude.append("1194")
     excl_str = ", ".join(str(p) for p in exclude)
     nft_src = f"""table inet udp-custom-catchall {{
     chain prerouting {{
@@ -1759,6 +1763,7 @@ ExecStop=/usr/sbin/nft delete table inet %i
 WantedBy=multi-user.target
 """)
     sh("systemctl daemon-reload 2>/dev/null; systemctl enable --now nftables-tunnel@udp-custom-catchall.service 2>/dev/null || true")
+    sh("systemctl restart nftables-tunnel@udp-custom-catchall.service 2>/dev/null || true")
     _deploy_nft_dedup_watchdog()
 
 def _deploy_nft_dedup_watchdog():
@@ -1999,12 +2004,21 @@ def install_ssl_tls():
     if sh("command -v ssl_tls 2>/dev/null") != "" and Path("/etc/systemd/system/ssl_tls.service").exists():
         print(f" {C['GREEN']}✔ SSL/TLS déjà installé.{C['RST']}");return
     sh("apt-get install -y -qq curl file 2>/dev/null")
-    r=sh("curl -fsSL 'https://github.com/kinf744/fasto/releases/download/v1.0.0-zivpn/ssl_tls' -o /usr/local/bin/ssl_tls 2>/dev/null && chmod +x /usr/local/bin/ssl_tls 2>/dev/null && echo OK")
-    if "OK" not in r: print(f" {C['RED']}✗ Échec téléchargement ssl_tls.{C['RST']}");return
+    src = None
+    for _cand in [Path(__file__).parent / "ssl_tls.go", Path("ssl_tls.go")]:
+        if _cand.exists():
+            src = str(_cand); break
+    ok = False
+    if src is not None and sh("command -v go 2>/dev/null") != "":
+        sh(f"go build -o /usr/local/bin/ssl_tls {src} 2>/dev/null || true")
+        ok = Path("/usr/local/bin/ssl_tls").exists()
+    if not ok:
+        r=sh("curl -fsSL 'https://github.com/kinf744/fasto/releases/download/v1.0.0-zivpn/ssl_tls' -o /usr/local/bin/ssl_tls 2>/dev/null && chmod +x /usr/local/bin/ssl_tls 2>/dev/null && echo OK")
+        if "OK" not in r: print(f" {C['RED']}✗ Échec téléchargement ssl_tls.{C['RST']}");return
+        if subprocess.run(["/usr/local/bin/ssl_tls", "--help"], capture_output=True, timeout=5).returncode != 0:
+            print(f" {C['RED']}✗ Binaire ssl_tls ne s'exécute pas.{C['RST']}");return
     if "ELF" not in sh("file /usr/local/bin/ssl_tls 2>/dev/null"):
         print(f" {C['RED']}✗ Binaire ssl_tls invalide (pas un ELF).{C['RST']}");return
-    if subprocess.run(["/usr/local/bin/ssl_tls", "--help"], capture_output=True, timeout=5).returncode != 0:
-        print(f" {C['RED']}✗ Binaire ssl_tls ne s'exécute pas.{C['RST']}");return
     svc = """[Unit]
 Description=Tunnel SSL/TLS (ssl_tls)
 After=network-online.target
@@ -2013,7 +2027,7 @@ StartLimitIntervalSec=0
 StartLimitBurst=0
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/ssl_tls -listen 444 -target-host 127.0.0.1 -target-port 1092
+ExecStart=/usr/local/bin/ssl_tls -listen 444 -target-host 127.0.0.1 -target-port 22 -target-port 109 -target-port 8443
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
@@ -2041,34 +2055,191 @@ def uninstall_ssl_tls():
     sh("systemctl reset-failed ssl_tls.service 2>/dev/null || true")
     print(f" {C['GREEN']}✔ SSL/TLS désinstallé.{C['RST']}")
 
+def _install_sshws_server():
+    """Installe le serveur sshws (WebSocket RAW + TCP RAW) en Python."""
+    server = r'''#!/usr/bin/env python3
+# sshws — TCP RAW Injector + WebSocket → SSH (portage Python de sshws.go)
+import argparse, base64, hashlib, os, socket, sys, threading, datetime
+
+wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+logDir = "/var/log/sshws"
+logFile = "/var/log/sshws/sshws.log"
+
+def setup_logging():
+    os.makedirs(logDir, exist_ok=True)
+    open(logFile, "a").close()
+
+def log(msg):
+    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    line = ts + " " + msg
+    try:
+        with open(logFile, "a") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    print(line, flush=True)
+
+def acceptKey(key):
+    h = hashlib.sha1((key + wsGUID).encode()).digest()
+    return base64.b64encode(h).decode()
+
+def ensure_systemd(listen, host, port):
+    servicePath = "/etc/systemd/system/sshws.service"
+    if os.path.exists(servicePath):
+        return
+    unit = (
+        "[Unit]\n"
+        "Description=SSHWS WS + TCP RAW Tunnel\n"
+        "After=network.target\n"
+        "Wants=network.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "User=root\n"
+        "ExecStart=/usr/local/bin/sshws -listen " + listen + " -target-host " + host + " -target-port " + port + "\n"
+        "Restart=always\n"
+        "RestartSec=1\n"
+        "LimitNOFILE=1048576\n"
+        "StandardOutput=journal\n"
+        "StandardError=journal\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    with open(servicePath, "w") as f:
+        f.write(unit)
+
+def pump(src, dst):
+    try:
+        while True:
+            b = src.recv(65536)
+            if not b:
+                break
+            dst.sendall(b)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+def tunnel(c, target):
+    try:
+        remote = socket.create_connection(target)
+    except OSError as e:
+        log("dial target failed: %s" % e)
+        try:
+            c.close()
+        except OSError:
+            pass
+        return
+    t1 = threading.Thread(target=pump, args=(c, remote), daemon=True)
+    t2 = threading.Thread(target=pump, args=(remote, c), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    try:
+        remote.close()
+    except OSError:
+        pass
+    try:
+        c.close()
+    except OSError:
+        pass
+
+def handleWebSocket(client, first, target):
+    req = first.decode("utf-8", "replace")
+    key = ""
+    for line in req.split("\n"):
+        if line.lower().startswith("sec-websocket-key"):
+            key = line.split(":", 1)[1].strip()
+    if key == "":
+        key = "dGhlIHNhbXBsZSBub25jZQ=="
+    resp = ("HTTP/1.1 101 KIGHMU-KIAJE\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + acceptKey(key) + "\r\n\r\n")
+    client.sendall(resp.encode())
+    tunnel(client, target)
+
+def handleTCP(client, target):
+    client.sendall(b"HTTP/1.1 200 OK KIGHMU-KIAJE\r\nConnection: keep-alive\r\n\r\n")
+    tunnel(client, target)
+
+def handleClient(client, addr, target):
+    try:
+        buf = client.recv(4096)
+    except OSError:
+        try:
+            client.close()
+        except OSError:
+            pass
+        return
+    if not buf:
+        try:
+            client.close()
+        except OSError:
+            pass
+        return
+    data = buf.lower()
+    if b"upgrade: websocket" in data:
+        log("[WS] " + str(addr))
+        handleWebSocket(client, buf, target)
+    else:
+        log("[TCP] " + str(addr))
+        handleTCP(client, target)
+
+def main():
+    listen = "80"
+    targetHost = "127.0.0.1"
+    targetPorts = []
+    args = sys.argv[1:]
+    i = 0
+    while i < len(args):
+        if args[i] == "-listen":
+            listen = args[i+1]; i += 2
+        elif args[i] == "-target-host":
+            targetHost = args[i+1]; i += 2
+        elif args[i] == "-target-port":
+            targetPorts.append(args[i+1]); i += 2
+        else:
+            i += 1
+    if not targetPorts:
+        targetPorts = ["22"]
+    setup_logging()
+    ensure_systemd(listen, targetHost, targetPorts[0])
+    target = (targetHost, int(targetPorts[0]))
+    ln = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    ln.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        ln.bind(("", int(listen)))
+    except OSError as e:
+        log("bind failed: %s" % e)
+        sys.exit(1)
+    ln.listen(128)
+    log("SSHWS WS + TCP RAW actif sur : %s" % listen)
+    while True:
+        try:
+            client, addr = ln.accept()
+        except OSError:
+            continue
+        threading.Thread(target=handleClient, args=(client, addr, target), daemon=True).start()
+
+if __name__ == "__main__":
+    main()
+
+'''
+    Path("/usr/local/bin/sshws").write_text(server)
+    Path("/usr/local/bin/sshws").chmod(0o755)
+
 def install_sshws():
-    # sshws d'origine : WS + TCP RAW port 80 direct (binaire v1).
+    # sshws d'origine : WS + TCP RAW port 80 direct (serveur Python).
     # Le WSS via HAProxy (backend ssh-wss, path /ssh-wss) est supprime :
     # l'unite est reecrite en version d'origine (migration v2 -> v1),
     # car le binaire v1 ne connait pas les flags -mode/-paths.
-    sh("apt-get install -y -qq curl python3-websockets 2>/dev/null || true")
-    if sh("python3 -c 'import websockets' 2>/dev/null && echo OK") != "OK":
-        sh("pip3 install websockets --quiet --break-system-packages 2>/dev/null || true")
-    r=sh("curl -fsSL 'https://github.com/kinf744/fasto/releases/download/v1.0.0-zivpn/sshws' -o /usr/local/bin/sshws 2>/dev/null && chmod +x /usr/local/bin/sshws 2>/dev/null && echo OK")
-    if "OK" not in r: print(f" {C['RED']}✗ Échec téléchargement sshws.{C['RST']}");return
-    if "ELF" not in sh("file /usr/local/bin/sshws 2>/dev/null"):
-        print(f" {C['RED']}✗ Binaire sshws invalide (pas un ELF).{C['RST']}");return
-    r=sh("curl -fsSL 'https://github.com/kinf744/fasto/releases/download/v1.0.0-zivpn/sshws.sha256' -o /tmp/sshws.sha256 2>/dev/null && echo OK")
-    if "OK" not in r:
-        print(f" {C['YELLOW']}⚠ Vérification SHA-256 sshws non disponible (skip).{C['RST']}")
-    else:
-        # Le fichier .sha256 contient "<hash>  sshws" (nom relatif) : sha256sum -c
-        # echoue selon le cwd. On compare donc le hash en Python directement
-        # avec le binaire telecharge.
-        try:
-            expected = Path("/tmp/sshws.sha256").read_text().split()[0].strip().lower()
-            actual = hashlib.sha256(Path("/usr/local/bin/sshws").read_bytes()).hexdigest().lower()
-            if expected == actual:
-                print(f" {C['GREEN']}✔ SHA-256 sshws vérifié.{C['RST']}")
-            else:
-                print(f" {C['RED']}✗ SHA-256 sshws mismatch (attendu {expected[:12]}…, obtenu {actual[:12]}…).{C['RST']}")
-        except Exception as e:
-            print(f" {C['YELLOW']}⚠ Vérification SHA-256 sshws impossible ({e}, skip).{C['RST']}")
+    _install_sshws_server()
     svc = """[Unit]
 Description=SSHWS Slipstream Tunnel
 After=network-online.target
@@ -2078,7 +2249,7 @@ StartLimitBurst=0
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/local/bin/sshws -listen 80 -target-host 127.0.0.1 -target-port 1092
+ExecStart=/usr/local/bin/sshws -listen 80 -target-host 127.0.0.1 -target-port 22 -target-port 109 -target-port 8443
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
@@ -3053,9 +3224,9 @@ def install_xray():
     sh("apt-get install -y -qq haproxy curl socat wget unzip jq ca-certificates 2>/dev/null || true")
     if sh("command -v xray 2>/dev/null") == "":
         print(f" {C['YELLOW']}► Installation de Xray...{C['RST']}")
-        r=sh("curl -fsSL 'https://github.com/kinf744/fasto/releases/download/v1.0.0-zivpn/xray' -o /usr/local/bin/xray 2>/dev/null && chmod +x /usr/local/bin/xray 2>/dev/null && echo OK")
+        r=sh("curl -fsSL 'https://github.com/XTLS/Xray-core/releases/download/v26.10.31/Xray-linux-64.zip' -o /tmp/xray.zip && unzip -o /tmp/xray.zip xray -d /tmp/xraynew >/dev/null 2>&1 && cp /tmp/xraynew/xray /usr/local/bin/xray && chmod +x /usr/local/bin/xray 2>/dev/null && echo OK")
         if "OK" not in r:
-            print(f" {C['RED']}✗ Échec téléchargement Xray.{C['RST']}")
+            print(f" {C['RED']}✗ Échec téléchargement Xray v26.10.31.{C['RST']}")
             return
     Path("/etc/xray").mkdir(parents=True, exist_ok=True)
     Path("/var/log/xray").mkdir(parents=True, exist_ok=True)
@@ -3329,6 +3500,130 @@ def uninstall_hysteria():
     sh("systemctl daemon-reload 2>/dev/null || true")
     print(f" {C['GREEN']}✔ Hysteria désinstallé.{C['RST']}")
 
+
+
+def _install_openvpn_ssl_material():
+    Path("/etc/openvpn").mkdir(parents=True, exist_ok=True)
+    ca_key = Path("/etc/openvpn/ca.key")
+    ca_crt = Path("/etc/openvpn/ca.crt")
+    srv_key = Path("/etc/openvpn/server.key")
+    srv_crt = Path("/etc/openvpn/server.crt")
+    if not ca_crt.exists():
+        sh("openssl req -x509 -newkey rsa:2048 -nodes -keyout /etc/openvpn/ca.key -out /etc/openvpn/ca.crt -subj /CN=OpenVPN-CA -days 3650 2>/dev/null || true")
+    if not srv_crt.exists():
+        sh("openssl req -newkey rsa:2048 -nodes -keyout /etc/openvpn/server.key -out /tmp/oasn.csr -subj /CN=localhost 2>/dev/null || true")
+        sh("openssl x509 -req -in /tmp/oasn.csr -CA /etc/openvpn/ca.crt -CAkey /etc/openvpn/ca.key -CAcreateserial -out /etc/openvpn/server.crt -days 3650 2>/dev/null || true")
+    sh("chmod 600 /etc/openvpn/ca.key /etc/openvpn/server.key 2>/dev/null || true")
+
+def _install_openvpn_ssl_configs():
+    Path("/etc/openvpn/openvptcp-ssl.conf").write_text("port 8443\nproto tcp-server\ndev tun\nkeepalive 10 120\ncipher AES-256-CBC\ndh /etc/openvpn/dh.pem\nca /etc/openvpn/ca.crt\ncert /etc/openvpn/server.crt\nkey /etc/openvpn/server.key\ntls-server\n")
+    Path("/etc/openvpn/openvpnudp-ssl.conf").write_text("port 8443\nproto udp\ndev tun\nkeepalive 10 120\ncipher AES-256-CBC\ndh /etc/openvpn/dh.pem\nca /etc/openvpn/ca.crt\ncert /etc/openvpn/server.crt\nkey /etc/openvpn/server.key\ntls-server\n")
+
+def install_openvptcp():
+    if sh("systemctl is-active openvptcp 2>/dev/null")=="active" and Path("/etc/openvpn/openvptcp.conf").exists():
+        print(f" {C['GREEN']}✔ OpenVPN TCP déjà installé (port 2096).{C['RST']}");return
+    if sh("command -v openvpn 2>/dev/null") == "":
+        sh("apt-get update -qq 2>/dev/null || true")
+        sh("apt-get install -y -qq openvpn 2>/dev/null || true")
+    if sh("command -v openvpn 2>/dev/null") == "":
+        print(f" {C['RED']}✗ OpenVPN (paquet apt) requis pour TCP 2096.{C['RST']}");return
+    Path("/etc/openvpn").mkdir(parents=True, exist_ok=True)
+    dh_path = Path("/etc/openvpn/dh.pem")
+    if not dh_path.exists():
+        sh("openssl dhparam -out /etc/openvpn/dh.pem 2048 2>/dev/null || true")
+    static_key_path = Path("/etc/openvpn/static.key")
+    if not static_key_path.exists():
+        sh("openvpn --genkey > /etc/openvpn/static.key 2>/dev/null || true")
+    sh("chmod 600 /etc/openvpn/static.key /etc/openvpn/dh.pem 2>/dev/null || true")
+    Path("/etc/openvpn/openvptcp.conf").write_text("port 2096\nproto tcp-server\ndev tun\nkeepalive 10 120\ncipher AES-256-CBC\ndh /etc/openvpn/dh.pem\nsecret /etc/openvpn/static.key\n")
+    svc = """[Unit]
+Description=OpenVPN TCP (port 2096)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+StartLimitBurst=0
+[Service]
+Type=simple
+ExecStart=/usr/sbin/openvpn --config /etc/openvpn/openvptcp.conf
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+[Install]
+WantedBy=multi-user.target
+"""
+    Path("/etc/systemd/system/openvptcp.service").write_text(svc)
+    sh("systemctl daemon-reload 2>/dev/null || true")
+    sh("systemctl enable --now openvptcp.service 2>/dev/null || true")
+    if sh("systemctl is-active openvptcp 2>/dev/null")=="active":
+        print(f" {C['GREEN']}✔ OpenVPN TCP installé et actif (port 2096).{C['RST']}")
+    else: print(f" {C['RED']}✗ OpenVPN TCP: échec démarrage.{C['RST']}")
+
+def uninstall_openvptcp():
+    sh("systemctl disable --now openvptcp 2>/dev/null || true")
+    Path("/etc/systemd/system/openvptcp.service").unlink(missing_ok=True)
+    Path("/etc/openvpn/openvptcp.conf").unlink(missing_ok=True)
+    sh("systemctl daemon-reload 2>/dev/null || true")
+    print(f" {C['GREEN']}✔ OpenVPN TCP désinstallé.{C['RST']}")
+
+def install_openvpnudp():
+    if sh("systemctl is-active openvpnudp 2>/dev/null")=="active" and Path("/etc/openvpn/openvpnudp.conf").exists():
+        print(f" {C['GREEN']}✔ OpenVPN UDP déjà installé (port 1194).{C['RST']}");return
+    if sh("command -v openvpn 2>/dev/null") == "":
+        sh("apt-get update -qq 2>/dev/null || true")
+        sh("apt-get install -y -qq openvpn 2>/dev/null || true")
+    if sh("command -v openvpn 2>/dev/null") == "":
+        print(f" {C['RED']}✗ OpenVPN (paquet apt) requis pour UDP 1194.{C['RST']}");return
+    Path("/etc/openvpn").mkdir(parents=True, exist_ok=True)
+    dh_path = Path("/etc/openvpn/dh.pem")
+    if not dh_path.exists():
+        sh("openssl dhparam -out /etc/openvpn/dh.pem 2048 2>/dev/null || true")
+    static_key_path = Path("/etc/openvpn/static.key")
+    if not static_key_path.exists():
+        sh("openvpn --genkey > /etc/openvpn/static.key 2>/dev/null || true")
+    sh("chmod 600 /etc/openvpn/static.key /etc/openvpn/dh.pem 2>/dev/null || true")
+    Path("/etc/openvpn/openvpnudp.conf").write_text("port 1194\nproto udp\ndev tun\nkeepalive 10 120\ncipher AES-256-CBC\ndh /etc/openvpn/dh.pem\nsecret /etc/openvpn/static.key\n")
+    svc = """[Unit]
+Description=OpenVPN UDP (port 1194)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+StartLimitBurst=0
+[Service]
+Type=simple
+ExecStart=/usr/sbin/openvpn --config /etc/openvpn/openvpnudp.conf
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+[Install]
+WantedBy=multi-user.target
+"""
+    Path("/etc/systemd/system/openvpnudp.service").write_text(svc)
+    sh("systemctl daemon-reload 2>/dev/null || true")
+    sh("systemctl enable --now openvpnudp.service 2>/dev/null || true")
+    _ensure_nat_catchall()
+    if sh("systemctl is-active openvpnudp 2>/dev/null")=="active":
+        print(f" {C['GREEN']}✔ OpenVPN UDP installé et actif (port 1194).{C['RST']}")
+    else: print(f" {C['RED']}✗ OpenVPN UDP: échec démarrage.{C['RST']}")
+
+def uninstall_openvpnudp():
+    sh("systemctl disable --now openvpnudp 2>/dev/null || true")
+    Path("/etc/systemd/system/openvpnudp.service").unlink(missing_ok=True)
+    Path("/etc/openvpn/openvpnudp.conf").unlink(missing_ok=True)
+    sh("systemctl daemon-reload 2>/dev/null || true")
+    _ensure_nat_catchall()
+    print(f" {C['GREEN']}✔ OpenVPN UDP désinstallé.{C['RST']}")
+
+def install_openvpn():
+    install_openvptcp()
+    install_openvpnudp()
+    _install_openvpn_ssl_material()
+    _install_openvpn_ssl_configs()
+
+def uninstall_openvpn():
+    uninstall_openvptcp()
+    uninstall_openvpnudp()
+    sh("rm -rf /etc/openvpn 2>/dev/null || true")
+
 def install_zivpn():
     if sh("command -v zivpn 2>/dev/null") != "" and Path("/etc/systemd/system/zivpn.service").exists():
         print(f" {C['GREEN']}✔ ZIVPN déjà installé.{C['RST']}");return
@@ -3430,7 +3725,7 @@ done
         sh("(crontab -l 2>/dev/null; echo '@reboot /usr/local/bin/kighmu-watchdog.sh >/dev/null 2>&1') | crontab - 2>/dev/null || true")
 
 def install_all_missing():
-    for fn in [install_ssh_stack, install_ssl_tls, install_sshws, install_xray, install_v2ray, install_badvpn, install_udp_custom, install_slowdns, install_hysteria, install_zivpn]:
+    for fn in [install_ssh_stack, install_ssl_tls, install_sshws, install_xray, install_v2ray, install_badvpn, install_udp_custom, install_slowdns, install_hysteria, install_zivpn, install_openvpn]:
         fn()
     _install_global_watchdog()
     sh("systemctl daemon-reload 2>/dev/null || true")
@@ -3451,7 +3746,7 @@ def uninstall_all_active(silent=False):
             print(f" {C['GREEN']}✔ Annulé.{C['RST']}")
             press_enter()
             return
-    for fn in [uninstall_zivpn, uninstall_hysteria, uninstall_slowdns, uninstall_udp_custom, uninstall_badvpn, uninstall_v2ray, uninstall_xray, uninstall_sshws, uninstall_ssl_tls, uninstall_dropbear]:
+    for fn in [uninstall_zivpn, uninstall_hysteria, uninstall_slowdns, uninstall_udp_custom, uninstall_badvpn, uninstall_v2ray, uninstall_xray, uninstall_sshws, uninstall_ssl_tls, uninstall_dropbear, uninstall_openvpn]:
         fn()
     sh("systemctl disable --now haproxy 2>/dev/null || true")
     for svc in ["nftables-tunnel@badvpn","nftables-tunnel@dropbear","nftables-tunnel@hysteria","nftables-tunnel@slowdns","nftables-tunnel@v2ray","nftables-tunnel@xray","nftables-tunnel@zivpn","nftables-tunnel@sshws","nftables-tunnel@ssl_tls","nftables-tunnel@udp-custom","badvpn-7100","badvpn-7200","badvpn-7300"]:
@@ -6863,9 +7158,10 @@ def scr_protocol_installer():
         "badvpn":proto_on("badvpn-udpgw"),"udp":proto_on("udp-custom"),
         "slowdns":proto_on("dnsdist","slowdns-ns4","slowdns-nv4"),
         "hyst":proto_on("hysteria"),"zivpn":proto_on("zivpn"),
+        "openvpn": sh("systemctl is-active openvptcp 2>/dev/null")=="active" or sh("systemctl is-active openvpnudp 2>/dev/null")=="active" or Path("/etc/systemd/system/openvptcp.service").exists() or Path("/etc/systemd/system/openvpnudp.service").exists(),
         "bot":Path("/usr/local/bin/kighmu").exists() and sh("systemctl is-active kighmu-bot 2>/dev/null")=="active"}
     pl=["SSH / DROPBEAR","WS-EPRO (SSH-WS)","SSL / TLS","XRAY (VMESS/VLESS/TROJAN)","V2RAY-DNS (VLESS+TROJAN)",
-        "BADVPN (UDPGW)","UDP CUSTOM","SLOWDNS","HYSTERIA","ZIVPN","INSTALL ALL MISSING","UNINSTALL ALL ACTIVE","TELEGRAM BOT"]
+        "BADVPN (UDPGW)","UDP CUSTOM","SLOWDNS","HYSTERIA","ZIVPN","OpenVPN","INSTALL ALL MISSING","UNINSTALL ALL ACTIVE","TELEGRAM BOT"]
     pw=max(len(l) for l in pl)
     def pil(i,l,s,w):
         sc=f"{C['GREEN']}[ON]{C['RST']} " if s else f"{C['RED']}[OFF]{C['RST']}"
@@ -6873,19 +7169,20 @@ def scr_protocol_installer():
         return f" {C['GREEN']}[{i}]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['WHITE']}{l:<{pw}}{C['RST']}  {sc}   {ac}"
     L=[];push_header(L,"full",f" {C['YELLOW']}○{C['RST']} {C['WHITE']}MENU :{C['RST']} {C['WHITE']}PROTOCOL INSTALLER{C['RST']}")
     sv=list(st.values())
-    L+=[pil(f"{i+1:02d}",pl[i],sv[i] if i<len(sv) else False,pw) for i in range(10)]
-    L+=["%SEP%",f" {C['GREEN']}[11]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['GREEN']}{pl[10]}{C['RST']}",
-        f" {C['GREEN']}[12]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['WHITE']}{pl[11]:<{pw}}{C['RST']}  {C['RED']}[!]{C['RST']}"]
+    L+=[pil(f"{i+1:02d}",pl[i],sv[i] if i<len(sv) else False,pw) for i in range(11)]
+    L+=["%SEP%",f" {C['GREEN']}[12]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['GREEN']}{pl[11]}{C['RST']}",
+        f" {C['GREEN']}[13]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['WHITE']}{pl[12]:<{pw}}{C['RST']}  {C['RED']}[!]{C['RST']}"]
     haproxy_st = f"{C['GREEN']}[ON]{C['RST']}" if _svc_ready("haproxy") else f"{C['RED']}[OFF]{C['RST']}"
     bst = st["bot"]
-    L+=[f" {C['GREEN']}[13]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['GREEN']}INSTALL TELEGRAM BOT{C['RST']}",
-        f" {C['GREEN']}[14]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['RED']}UNINSTALL TELEGRAM BOT{C['RST']}" + (f"  {C['GREEN']}[ON]{C['RST']}" if bst else f"  {C['RED']}[OFF]{C['RST']}"),
-        f" {C['GREEN']}[15]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['CYAN']}PANEL WEB{C['RST']}" + (f"  {C['GREEN']}[ON]{C['RST']}" if panel_web_installed() else f"  {C['RED']}[OFF]{C['RST']}"),
+    L+=[f" {C['GREEN']}[14]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['GREEN']}INSTALL TELEGRAM BOT{C['RST']}",
+        f" {C['GREEN']}[15]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['RED']}UNINSTALL TELEGRAM BOT{C['RST']}" + (f"  {C['GREEN']}[ON]{C['RST']}" if bst else f"  {C['RED']}[OFF]{C['RST']}"),
+        f" {C['GREEN']}[16]{C['RST']} {C['YELLOW']}⇨{C['RST']} {C['CYAN']}PANEL WEB{C['RST']}" + (f"  {C['GREEN']}[ON]{C['RST']}" if panel_web_installed() else f"  {C['RED']}[OFF]{C['RST']}"),
         "%SEP%",
         f" {C['YELLOW']}○{C['RST']} {C['GRAY']}Dependencies (auto-installed with Xray):{C['RST']}",
         f" {C['YELLOW']}○{C['RST']} {C['WHITE']}HAProxy{C['RST']} {haproxy_st}          {C['GRAY']}(TLS 443 / NTLS 8880){C['RST']}",
         "%SEP%",f" {C['BTNBG']} [0] ⇦ [ BACK TO MAIN MENU ] {C['RST']}","%SEP%"]
     render_panel(L)
+
 
 def scr_update_remove():
     SB=flag_status("backup_before_update")
@@ -7065,6 +7362,7 @@ def menu_manage_users():
         elif CH in("3","03"): submenu_family("V2RAY-DNS",["v2raydns"])
         elif CH in("4","04"): submenu_family("ZIVPN",["zivpn"])
         elif CH in("5","05"): submenu_family("HYSTERIA",["hysteria"])
+        elif CH in("6","06"): submenu_family("OpenVPN",["openvptcp","openvpnudp"])
         elif CH in("0",): return
 
 def submenu_family(title,protos):
@@ -7141,16 +7439,17 @@ def menu_protocol_installer():
         elif CH in ("8","08"): proto_action("SLOWDNS (53/5353/5354)", install_slowdns, uninstall_slowdns, configure_slowdns)
         elif CH in ("9","09"): proto_action("HYSTERIA (20000-50000)", install_hysteria, uninstall_hysteria)
         elif CH in ("10",): proto_action("ZIVPN (5667 / 6000-19999)", install_zivpn, uninstall_zivpn)
-        elif CH in ("11","12"): (install_all_missing if CH=="11" else uninstall_all_active)();press_enter()
-        elif CH=="13": install_telegram_bot()
-        elif CH=="14":
+        elif CH in ("11",): proto_action("OpenVPN (2096 / 1194)", install_openvpn, uninstall_openvpn)
+        elif CH in ("12","13"): (install_all_missing if CH=="12" else uninstall_all_active)();press_enter()
+        elif CH=="14": install_telegram_bot()
+        elif CH=="15":
             print(f" {C['YELLOW']}⚠{C['RST']} {C['WHITE']}Cette action va supprimer :{C['RST']}")
             print(f" {C['GRAY']}  • Le service kighmu-bot{C['RST']}")
             print(f" {C['GRAY']}  • Le binaire et la config (token Telegram){C['RST']}")
             print(f" {C['GRAY']}  • Les crontabs et le package python-telegram-bot{C['RST']}")
             if input(f" {C['RED']}► Tapez 'yes' pour confirmer :{C['RST']} ").strip().lower() == "yes":
                 uninstall_telegram_bot()
-        elif CH=="15": menu_panel_web()
+        elif CH=="16": menu_panel_web()
         elif CH=="0": return
 
 def menu_update_remove():
@@ -7425,7 +7724,16 @@ def show_ssh_details_screen(mode,user,passwd,exp,quota="0"):
         f" {C['YELLOW']}○{C['RST']} {C['WHITE']}CONNECTION LINKS{C['RST']}","",
          f"   {C['YELLOW']}[1] SSH WS ..............{C['RST']}",f"%FREE%   {dom}:80@{user}:{passwd}","",
          f"   {C['YELLOW']}[2] SSL/TLS .............{C['RST']}",f"%FREE%   {dom}:444@{user}:{passwd}","",
-         f"   {C['YELLOW']}[3] SSH UDP .............{C['RST']}",f"%FREE%   {dom}:1-65535@{user}:{passwd}","%SEP%",
+         f"   {C['YELLOW']}[3] SSH UDP .............{C['RST']}",f"%FREE%   {dom}:1-65535@{user}:{passwd}","",
+       f" {C['YELLOW']}○{C['RST']} {C['WHITE']}CONFIG CLIENT OPENVPN{C['RST']}",
+       f"   {C['YELLOW']}*Config download (TCP, port 2096)*{C['RST']}",
+       f"   {C['GREEN']}http://{dom}:80/openvptcp.conf{C['RST']}",
+       f"   {C['YELLOW']}*Config download (UDP, port 1194)*{C['RST']}",
+       f"   {C['GREEN']}http://{dom}:80/openvpnudp.conf{C['RST']}",
+       f"   {C['YELLOW']}*Config download (SSL, port 8443)*{C['RST']}",
+       f"   {C['GREEN']}http://{dom}:80/openvptcp-ssl.conf{C['RST']}",
+       f"   {C['YELLOW']}*Config download (WS-SSL, port 8443)*{C['RST']}",
+       f"   {C['GREEN']}http://{dom}:80/openvpn-ws-ssl.conf{C['RST']}","%SEP%",
        f" {C['YELLOW']}○{C['RST']} {C['WHITE']}WS PAYLOAD{C['RST']}",
        f"%FREE%   {C['GRAY']}GET / HTTP/1.1[crlf]Host: {dom}[crlf]Connection: Upgrade[crlf]User-Agent: {ua}[crlf]Upgrade: websocket[crlf][crlf]{C['RST']}",
        "%SEP%",f" {C['YELLOW']}○{C['RST']} {C['WHITE']}SLOWDNS (PORT 53){C['RST']}",
@@ -8970,6 +9278,10 @@ def build_ssh_details(user, pwd, exp, quota):
         "*CONNECTION LINKS*\n\n1" + chr(0xFE0F) + chr(0x20E3) + " SSH WS\n`"+dom+":80@"+user+":"+pwd+"`\n\n"
         "2" + chr(0xFE0F) + chr(0x20E3) + " SSL/TLS\n`"+dom+":444@"+user+":"+pwd+"`\n\n"
         "3" + chr(0xFE0F) + chr(0x20E3) + " SSH UDP\n`"+dom+":1-65535@"+user+":"+pwd+"`\n\n"
+        "*Config download (TCP, port 2096)*\n`http://"+dom+":80/openvptcp.conf`\n\n"
+        "*Config download (UDP, port 1194)*\n`http://"+dom+":80/openvpnudp.conf`\n\n"
+        "*Config download (SSL, port 8443)*\n`http://"+dom+":80/openvptcp-ssl.conf`\n"
+        "*Config download (WS-SSL, port 8443)*\n`http://"+dom+":80/openvpn-ws-ssl.conf`\n\n"
         "*WS PAYLOAD*\n`GET / HTTP/1.1[crlf]Host: "+dom+"[crlf]Connection: Upgrade[crlf]User-Agent: Mozilla/5.0[crlf]Upgrade: websocket[crlf][crlf]`\n\n"
         "*SLOWDNS (FASTDNS)*\nConfigure your SlowDNS app with:\n" + chr(0x2022) + " DNS IP: `"+ip+"` (port 53)\n" + chr(0x2022) + " NameServer: `"+ns+"`\n" + chr(0x2022) + " Public Key: `"+pub+"`\n\n"
         "*Apps:* HTTP Injector, CUSTOM, SocksIP, SSC ZIVPN")
@@ -9046,6 +9358,40 @@ def build_zivpn_details(user, pwd, exp, quota):
         + D + " User: `"+user+"`\n" + D + " Domain: `"+dom+"`\n" + D + " Obfs: `zivpn`\n" + D + " Expires: `"+exp+"`\n"
         + D + " Quota: `"+qs+"`\n" + D + " Password: `"+pwd+"`\n" + D + " Port: `5667`\n\n"
         "Use a ZIVPN client with the above details.")
+
+def build_openvptcp_details(user, pwd, exp, quota):
+    dom = get_domain(); ip = get_ip()
+    B = chr(0x2501); D = chr(0x2022)
+    qs = _detail_quota("openvptcp", user, quota)
+    link_tcp = f"http://{dom}:80/openvptcp.conf"
+    link_udp = f"http://{dom}:80/openvpnudp.conf"
+    link_ssl = f"http://{dom}:80/openvptcp-ssl.conf"
+    link_ws = f"http://{dom}:80/openvpn-ws-ssl.conf"
+    return (chr(0x1F50C) + " *OPENVPN TCP USER DETAILS*\n" + B*20 + "\n"
+        + D + " User: `"+user+"`\n" + D + " Domain: `"+dom+"`\n" + D + " VPS IP: `"+ip+"`\n"
+        + D + " Expires: `"+exp+"`\n" + D + " Quota: "+qs+"\n\n"
+        "*Config download (TCP, port 2096)*\n" + D + " `"+link_tcp+"`\n"
+        "*Config download (UDP, port 1194)*\n" + D + " `"+link_udp+"`\n"
+        "*Config download (SSL, port 8443)*\n" + D + " `"+link_ssl+"`\n"
+        "*Config download (WS-SSL, port 8443)*\n" + D + " `"+link_ws+"`\n\n"
+        "Use an OpenVPN client with the above details.")
+
+def build_openvpnudp_details(user, pwd, exp, quota):
+    dom = get_domain(); ip = get_ip()
+    B = chr(0x2501); D = chr(0x2022)
+    qs = _detail_quota("openvpnudp", user, quota)
+    link_tcp = f"http://{dom}:80/openvptcp.conf"
+    link_udp = f"http://{dom}:80/openvpnudp.conf"
+    link_ssl = f"http://{dom}:80/openvptcp-ssl.conf"
+    link_ws = f"http://{dom}:80/openvpn-ws-ssl.conf"
+    return (chr(0x1F50C) + " *OPENVPN UDP USER DETAILS*\n" + B*20 + "\n"
+        + D + " User: `"+user+"`\n" + D + " Domain: `"+dom+"`\n" + D + " VPS IP: `"+ip+"`\n"
+        + D + " Expires: `"+exp+"`\n" + D + " Quota: "+qs+"\n\n"
+        "*Config download (TCP, port 2096)*\n" + D + " `"+link_tcp+"`\n"
+        "*Config download (UDP, port 1194)*\n" + D + " `"+link_udp+"`\n"
+        "*Config download (SSL, port 8443)*\n" + D + " `"+link_ssl+"`\n"
+        "*Config download (WS-SSL, port 8443)*\n" + D + " `"+link_ws+"`\n\n"
+        "Use an OpenVPN client with the above details.")
 
 def build_v2raydns_details(user, uuid, exp, quota):
     dom = get_domain(); pub, ns, nv4 = get_slowdns_info(); ip = get_ip()
@@ -9467,7 +9813,7 @@ Expired resellers auto-deactivated daily by cron.
             user=text
             if not (USERDIR/user).exists():await reply_cls(update,ctx,f"❌ `{user}` not found.",reply_markup=back_kb("users"),parse_mode="Markdown");ctx.user_data.clear();return
             p=_meta_get(user,"proto");e=_meta_get(user,"exp");pw=_meta_get(user,"pass");u=_meta_get(user,"uuid");q=_meta_get(user,"quota")or"0"
-            bd={"ssh":build_ssh_details,"vless":build_vless_details,"trojan":build_trojan_details,"vmess":build_vmess_details,"shadow":build_shadow_details,"ss":build_shadow_details,"shadowsocks":build_shadow_details,"zivpn":build_zivpn_details,"hysteria":build_hysteria_details,"v2raydns":build_v2raydns_details}
+            bd={"ssh":build_ssh_details,"vless":build_vless_details,"trojan":build_trojan_details,"vmess":build_vmess_details,"shadow":build_shadow_details,"ss":build_shadow_details,"shadowsocks":build_shadow_details,"zivpn":build_zivpn_details,"hysteria":build_hysteria_details,"v2raydns":build_v2raydns_details,"openvptcp":build_openvptcp_details,"openvpnudp":build_openvpnudp_details}
             fn=bd.get(p)
             if fn:
                 if p in("vless","vmess","v2raydns"):txt=fn(user,u or "?",e,q)
@@ -9704,7 +10050,7 @@ Expired resellers auto-deactivated daily by cron.
             await update.message.reply_text(f"❌ {msgs.get(rc,'Error')}.",reply_markup=back_kb("users"),parse_mode="Markdown")
             ctx.user_data.clear();return
         apw=_meta_get(user,"pass")or pwd;uuid=_meta_get(user,"uuid")or ""
-        bd={"ssh":build_ssh_details,"vless":build_vless_details,"trojan":build_trojan_details,"vmess":build_vmess_details,"shadow":build_shadow_details,"ss":build_shadow_details,"shadowsocks":build_shadow_details,"zivpn":build_zivpn_details,"hysteria":build_hysteria_details,"v2raydns":build_v2raydns_details}
+        bd={"ssh":build_ssh_details,"vless":build_vless_details,"trojan":build_trojan_details,"vmess":build_vmess_details,"shadow":build_shadow_details,"ss":build_shadow_details,"shadowsocks":build_shadow_details,"zivpn":build_zivpn_details,"hysteria":build_hysteria_details,"v2raydns":build_v2raydns_details,"openvptcp":build_openvptcp_details,"openvpnudp":build_openvpnudp_details}
         fn=bd.get(rp)
         if fn:
             if rp in("vless","vmess","v2raydns"):txt=fn(user,uuid or "?",exp,quota)
@@ -10092,7 +10438,7 @@ if BOT_AVAILABLE:
             ctx.user_data.clear();return
         _meta_set(user,"reseller",str(rid))
         apw=_meta_get(user,"pass")or pwd;uuid=_meta_get(user,"uuid")or""
-        bd={"ssh":build_ssh_details,"vless":build_vless_details,"trojan":build_trojan_details,"vmess":build_vmess_details,"shadow":build_shadow_details,"ss":build_shadow_details,"shadowsocks":build_shadow_details,"zivpn":build_zivpn_details,"hysteria":build_hysteria_details,"v2raydns":build_v2raydns_details}
+        bd={"ssh":build_ssh_details,"vless":build_vless_details,"trojan":build_trojan_details,"vmess":build_vmess_details,"shadow":build_shadow_details,"ss":build_shadow_details,"shadowsocks":build_shadow_details,"zivpn":build_zivpn_details,"hysteria":build_hysteria_details,"v2raydns":build_v2raydns_details,"openvptcp":build_openvptcp_details,"openvpnudp":build_openvpnudp_details}
         fn=bd.get(rp)
         if fn:
             if rp in("vless","vmess","v2raydns"):txt=fn(user,uuid or "?",exp,quota)
