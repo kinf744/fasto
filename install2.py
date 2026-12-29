@@ -8354,7 +8354,7 @@ def init_reseller_db():
         active INTEGER NOT NULL DEFAULT 1
     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS reseller_anchor (
-        client_name TEXT PRIMARY KEY,
+        telegram_id INTEGER PRIMARY KEY,
         max_users INTEGER NOT NULL,
         data_quota_gb REAL NOT NULL
     )""")
@@ -8362,17 +8362,20 @@ def init_reseller_db():
         rid INTEGER PRIMARY KEY,
         total_bytes REAL NOT NULL DEFAULT 0.0
     )""")
-    conn.execute("INSERT OR IGNORE INTO reseller_anchor (client_name,max_users,data_quota_gb) SELECT client_name,max_users,data_quota_gb FROM resellers")
+    conn.execute("""CREATE TABLE IF NOT EXISTS deleted_users (
+        user TEXT PRIMARY KEY
+    )""")
+    conn.execute("INSERT OR IGNORE INTO reseller_anchor (telegram_id,max_users,data_quota_gb) SELECT telegram_id,max_users,data_quota_gb FROM resellers")
     for r in conn.execute("SELECT id FROM resellers").fetchall():
         if not conn.execute("SELECT 1 FROM reseller_usage WHERE rid=?", (r[0],)).fetchone():
             used = reseller_data_used(r[0])
             conn.execute("INSERT INTO reseller_usage (rid,total_bytes) VALUES (?,?)", (r[0], used))
     conn.commit(); conn.close()
 
-def get_reseller_anchor(name):
+def get_reseller_anchor(tg_id):
     init_reseller_db()
     conn = sqlite3.connect(str(RESELLER_DB)); conn.row_factory = sqlite3.Row
-    r = conn.execute("SELECT max_users,data_quota_gb FROM reseller_anchor WHERE client_name=?", (name,)).fetchone()
+    r = conn.execute("SELECT max_users,data_quota_gb FROM reseller_anchor WHERE telegram_id=?", (tg_id,)).fetchone()
     conn.close()
     return dict(r) if r else None
 
@@ -8384,13 +8387,14 @@ def record_deleted_user_usage(user):
     if used:
         init_reseller_db()
         conn = sqlite3.connect(str(RESELLER_DB))
+        conn.execute("INSERT OR IGNORE INTO deleted_users (user) VALUES (?)", (user,))
         conn.execute("""INSERT INTO reseller_usage (rid,total_bytes) VALUES (?,?)
                         ON CONFLICT(rid) DO UPDATE SET total_bytes=total_bytes+excluded.total_bytes""", (int(rid), used))
         conn.commit(); conn.close()
 
 def reseller_add(name, tg_id, token, exp, max_u, quota, tunnels, access_code=""):
     init_reseller_db()
-    anc = get_reseller_anchor(name)
+    anc = get_reseller_anchor(tg_id)
     if anc is not None:
         max_u = anc["max_users"]
         quota = anc["data_quota_gb"]
@@ -8422,9 +8426,9 @@ def reseller_list():
 def reseller_delete(rid):
     init_reseller_db()
     conn = sqlite3.connect(str(RESELLER_DB))
-    r = conn.execute("SELECT client_name,max_users,data_quota_gb FROM resellers WHERE id=?", (rid,)).fetchone()
+    r = conn.execute("SELECT telegram_id,max_users,data_quota_gb FROM resellers WHERE id=?", (rid,)).fetchone()
     if r:
-        conn.execute("INSERT OR REPLACE INTO reseller_anchor (client_name,max_users,data_quota_gb) VALUES (?,?,?)",
+        conn.execute("INSERT OR REPLACE INTO reseller_anchor (telegram_id,max_users,data_quota_gb) VALUES (?,?,?)",
                       (r[0], r[1], r[2]))
     conn.execute("DELETE FROM resellers WHERE id=?", (rid,))
     conn.commit(); conn.close()
