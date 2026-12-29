@@ -2,6 +2,7 @@
 """Kighmu Panel - VPS Management (Python port of install2.sh)"""
 
 import os, sys, json, subprocess, sqlite3, re, asyncio, logging, base64, signal
+import contextlib
 import uuid as _uuid, time, shutil, pathlib, socket, hashlib, secrets, fcntl
 from datetime import datetime, date, timedelta
 from pathlib import Path
@@ -65,7 +66,7 @@ def vislen(s): return len(strip_ansi(s))
 
 def clear_screen():
     os.system("stty sane 2>/dev/null")
-    subprocess.run("TERM=xterm-256color tput clear 2>/dev/null", shell=True)
+    subprocess.run(["tput", "clear"], env={**os.environ, "TERM": "xterm-256color"})
     sys.stdout.write("\033[H\033[2J\033[3J")
     sys.stdout.write("\n" * 80)
     sys.stdout.write("\033[H\033[2J\033[3J")
@@ -577,10 +578,15 @@ def create_user(proto, user, days, passwd="", limit="1", quota="0"):
             return 3
         write_meta(user, "ssh", exp, limit, passwd, "", quota)
         _install_ssh_banner_shell()
-        sh(f"usermod -s {SSH_SHELL} {user} 2>/dev/null || true")
+        _run(["usermod", "-s", SSH_SHELL, user])
         _ssh_quota_apply()
         ns = sh("cat /etc/slowdns/ns.conf 2>/dev/null")
-        if ns: sh(f"echo '{user}|{passwd}|{limit}|{exp}|{get_ip()}|{get_domain()}|{ns}' >> /etc/kighmu/users.list 2>/dev/null || true")
+        if ns:
+            try:
+                line = f"{user}|{passwd}|{limit}|{exp}|{get_ip()}|{get_domain()}|{ns}"
+                _append_users_list_line(line)
+            except Exception:
+                pass
     elif proto in ("vmess","vless"):
         uuid = gen_uuid()
         if not XRAY_USERS.exists(): XRAY_USERS.write_text('{"vmess":[],"vless":[],"trojan":[],"shadow":[]}')
@@ -1663,12 +1669,13 @@ WantedBy=multi-user.target
     # (bug corrigé) la table kighmu existante ne doit PAS court-circuiter
     # la création du catchall udp-custom (sinon jamais déployé en réinstall)
     if sh("nft list table inet kighmu 2>/dev/null") == "":
-        for c in [
-            "add table inet kighmu",
-            "'add chain inet kighmu input { type filter hook input priority 0; policy accept; }'",
-            "'add chain inet kighmu output { type filter hook output priority 0; policy accept; }'",
-            "'add chain inet kighmu forward { type filter hook forward priority 0; policy accept; }'",
-        ]: sh(f"nft {c} 2>/dev/null || true")
+        for args in (
+            ["nft", "add", "table", "inet", "kighmu"],
+            ["nft", "add", "chain", "inet", "kighmu", "input", "{ type filter hook input priority 0; policy accept; }"],
+            ["nft", "add", "chain", "inet", "kighmu", "output", "{ type filter hook output priority 0; policy accept; }"],
+            ["nft", "add", "chain", "inet", "kighmu", "forward", "{ type filter hook forward priority 0; policy accept; }"],
+        ):
+            subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     _configure_resolv()
     _ensure_nat_catchall()
 
@@ -1676,25 +1683,37 @@ def _deploy_nft(name, nft_src):
     _ensure_nft_base()
     Path("/etc/nftables").mkdir(parents=True, exist_ok=True)
     Path(f"/etc/nftables/{name}.nft").write_text(nft_src)
-    ok = sh(f"nft -c -f /etc/nftables/{name}.nft 2>/dev/null && echo OK")
+    check = subprocess.run(["nft", "-c", "-f", f"/etc/nftables/{name}.nft"],
+                           capture_output=True, text=True, timeout=10)
+    ok = check.returncode == 0
     if ok:
         # Idempotence : supprime la table existante avant rechargement
         # pour eviter le MERGE nft (sinon regles dupliquees en reinstall).
-        sh(f"nft delete table inet {name} 2>/dev/null || true")
-        sh(f"systemctl enable nftables-tunnel@{name}.service 2>/dev/null || true")
-        sh(f"systemctl restart nftables-tunnel@{name}.service 2>/dev/null || true")
-        if sh(f"nft list table inet {name} 2>/dev/null") == "":
-            sh(f"nft -f /etc/nftables/{name}.nft 2>/dev/null || true")
+        subprocess.run(["nft", "delete", "table", "inet", name],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        subprocess.run(["systemctl", "enable", f"nftables-tunnel@{name}.service"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        subprocess.run(["systemctl", "restart", f"nftables-tunnel@{name}.service"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        r = subprocess.run(["nft", "list", "table", "inet", name],
+                          capture_output=True, text=True, timeout=10)
+        if not r.stdout.strip():
+            subprocess.run(["nft", "-f", f"/etc/nftables/{name}.nft"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     else:
         print(f" {C['RED']}✗ nftables {name}: règle invalide, ignorée.{C['RST']}")
 
 def _remove_nft(name):
-    sh(f"systemctl disable --now nftables-tunnel@{name}.service 2>/dev/null || true")
+    subprocess.run(["systemctl", "disable", "--now", f"nftables-tunnel@{name}.service"],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     Path(f"/etc/nftables/{name}.nft").unlink(missing_ok=True)
     # Suppression verifiee : si la table persiste (merges/residus), force le delete
     for _ in range(3):
-        sh(f"nft delete table inet {name} 2>/dev/null || true")
-        if sh(f"nft list table inet {name} 2>/dev/null") == "":
+        subprocess.run(["nft", "delete", "table", "inet", name],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        r = subprocess.run(["nft", "list", "table", "inet", name],
+                          capture_output=True, text=True, timeout=10)
+        if not r.stdout.strip():
             break
 
 def _configure_resolv():
@@ -1873,12 +1892,20 @@ if __name__ == "__main__":
 '''
     try:
         Path(WATCHDOG).write_text(src)
-        sh(f"chmod +x {WATCHDOG}")
+        os.chmod(WATCHDOG, 0o755)
         # cron toutes les minutes + au reboot
-        sh("systemctl disable --now nftables-nat.service 2>/dev/null || true")
-        crontab = sh("crontab -l 2>/dev/null")
+        subprocess.run(["systemctl", "disable", "--now", "nftables-nat.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        cr = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
+        if cr.returncode == 0:
+            crontab = cr.stdout
+        else:
+            crontab = ""
         if "kighmu-nft-dedup" not in crontab:
-            sh(f"(crontab -l 2>/dev/null | grep -v kighmu-nft-dedup; echo '* * * * * {WATCHDOG} >/dev/null 2>&1'; echo '@reboot {WATCHDOG} >/dev/null 2>&1') | crontab - 2>/dev/null || true")
+            lines = [l for l in crontab.splitlines() if "kighmu-nft-dedup" not in l]
+            lines.append(f"* * * * * {WATCHDOG} >/dev/null 2>&1")
+            lines.append(f"@reboot {WATCHDOG} >/dev/null 2>&1")
+            newcr = "\n".join(lines) + "\n"
+            subprocess.run(["crontab", "-"], input=newcr, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     except Exception as e:
         print(f" {C['RED']}✗ echec deploiement watchdog dedup : {e}{C['RST']}")
 
@@ -2384,7 +2411,7 @@ def _cert_status(cert_file, domain, min_valid_days=7):
         return False, f"domaine différent ({subj})"
     if issuer and issuer[0] == subj:
         return False, "auto-signé"
-    rc = subprocess.run(f"openssl x509 -in {p} -noout -checkend {min_valid_days*86400}", shell=True, capture_output=True).returncode
+    rc = subprocess.run(["openssl", "x509", "-in", str(p), "-noout", "-checkend", str(min_valid_days*86400)], capture_output=True).returncode
     if rc != 0:
         exp = sh(f"openssl x509 -in {p} -enddate -noout 2>/dev/null | cut -d= -f2")
         return False, f"expire dans < {min_valid_days}j ({exp})"
@@ -2421,6 +2448,31 @@ def _port80_holders():
         holders.append((pid, unit))
     return holders
 
+def _kill_pid(pid, sig, expected_user=None):
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return
+    if pid <= 1:
+        return
+    if expected_user is not None:
+        try:
+            import pwd
+            expected_uid = pwd.getpwnam(expected_user).pw_uid
+            with open(f"/proc/{pid}/status") as f:
+                for l in f:
+                    if l.startswith("Uid:"):
+                        uid = int(l.split()[1])
+                        if uid != expected_uid:
+                            return
+                        break
+        except (KeyError, FileNotFoundError, ProcessLookupError, PermissionError, ValueError, IndexError):
+            return
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
 def _port80_acquire():
     """Libère le port 80 le temps d'une opération qui en a besoin (validation
     ACME standalone/webroot, installation d'un service sur un autre port…) :
@@ -2441,13 +2493,13 @@ def _port80_acquire():
     for pid, unit in holders:
         if not unit and Path(f"/proc/{pid}").exists():
             print(f" {C['YELLOW']}⚠ Port 80 tenu par le processus {pid} (sans service systemd) — arrêt temporaire.{C['RST']}")
-            sh(f"kill -TERM {pid} 2>/dev/null || true")
+            _kill_pid(pid, signal.SIGTERM)
     for _ in range(25):
         if not _port80_holders(): break
         time.sleep(0.2)
     for pid, unit in holders:
         if not unit and Path(f"/proc/{pid}").exists():
-            sh(f"kill -KILL {pid} 2>/dev/null || true")
+            _kill_pid(pid, signal.SIGKILL)
     return stopped
 
 def _port80_release(stopped):
@@ -3378,8 +3430,8 @@ def install_v2ray():
     iface = sh("ip route show default 2>/dev/null") or ""
     iface = iface.split("dev ")[-1].split()[0] if "dev " in iface else ""
     if iface:
-        sh(f"tc qdisc del dev {iface} root 2>/dev/null || true")
-        sh(f"tc qdisc add dev {iface} root fq 2>/dev/null || true")
+        subprocess.run(["tc", "qdisc", "del", "dev", iface, "root"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        subprocess.run(["tc", "qdisc", "add", "dev", iface, "root", "fq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     r=sh("curl -fsSL 'https://github.com/kinf744/fasto/releases/download/v1.0.0-zivpn/v2ray' -o /usr/local/bin/v2ray 2>/dev/null && chmod +x /usr/local/bin/v2ray 2>/dev/null && echo OK")
     if "OK" not in r:
         print(f" {C['RED']}✗ Échec téléchargement V2ray.{C['RST']}");return
@@ -3730,6 +3782,22 @@ def install_all_missing():
     _install_global_watchdog()
     sh("systemctl daemon-reload 2>/dev/null || true")
 
+def _delete_nft_nat_rules_matching(fam, r):
+    import re
+    try:
+        out = subprocess.run(["nft", "--handle", "list", "chain", fam, "nat", "prerouting"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return
+    for line in out.splitlines():
+        if r not in line:
+            continue
+        m = re.search(r'# handle (\d+)', line)
+        if m:
+            h = m.group(1)
+            subprocess.run(["nft", "delete", "rule", fam, "nat", "prerouting", "handle", h],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+
 def uninstall_all_active(silent=False):
     if not silent:
         clear_screen()
@@ -3754,12 +3822,12 @@ def uninstall_all_active(silent=False):
         sh(f"systemctl disable {svc} 2>/dev/null || true")
     sh("systemctl daemon-reload && systemctl reset-failed 2>/dev/null || true")
     for tbl in ["badvpn","dropbear","hysteria","slowdns","v2ray","xray","zivpn","sshws","ssl_tls","udp-custom","udp-custom-catchall"]:
-        sh(f"nft delete table inet {tbl} 2>/dev/null || true")
+        subprocess.run(["nft", "delete", "table", "inet", tbl], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     # Ne PAS supprimer ip nat / ip6 nat en bloc (tables partagees avec Docker/kighmu).
     # On retire seulement les regles dnat/redirect pilotees par le panel.
     for fam in ["ip", "ip6"]:
         for r in ["dnat to :36712", "dnat to :20000", "dnat to :5667", "redirect to :5300", "redirect to :53"]:
-            sh(f"nft list chain {fam} nat prerouting 2>/dev/null | grep -q '{r}' && nft --handle list chain {fam} nat prerouting 2>/dev/null | grep '{r}' | sed -n 's/.*# handle \\([0-9]*\\).*/\\1/p' | while read h; do nft delete rule {fam} nat prerouting handle $h 2>/dev/null; done || true")
+            _delete_nft_nat_rules_matching(fam, r)
     sh("systemctl disable --now nftables-nat.service nftables-tunnel.service 2>/dev/null || true")
     print(f"\n {C['RED']}✔ Tous les tunnels ont été désinstallés.{C['RST']}")
     if not silent:
@@ -6429,7 +6497,7 @@ def _auto_uninstall_all():
     sh("rm -f /usr/local/bin/xray-* /usr/local/bin/dropbear* /usr/local/sbin/dropbear 2>/dev/null || true")
     for u in panel_system_accounts():
         _run(["userdel", "-f", u])
-        sh(f"rm -rf /home/{u} 2>/dev/null || true")
+        _remove_home_dir(u)
     if USERDIR.exists():
         for uf in USERDIR.iterdir():
             if uf.is_file() and _meta_get(uf.name, "proto") == "ssh":
@@ -6489,7 +6557,7 @@ def _panel_db_delete_client(user):
             return
         if not shutil.which("mysql"):
             return
-        q = f"SELECT id,reseller_id FROM clients WHERE username='{user}';"
+        q = "SELECT id,reseller_id FROM clients WHERE username='%s';" % user
         out = subprocess.run(["mysql", "-N", "-s", PW_DB_NAME, "-e", q],
                              capture_output=True, text=True, timeout=10)
         if out.returncode != 0 or not out.stdout.strip():
@@ -6571,13 +6639,80 @@ def _panel_db_sync_client(user, exp=None, quota=None, unblock_quota=False, passw
             sets.append(f"uuid='{uesc}'")
         if not sets:
             return
-        q = f"UPDATE clients SET {','.join(sets)} WHERE username='{user}';"
+        q = "UPDATE clients SET %s WHERE username='%s';" % (','.join(sets), user)
         subprocess.run(["mysql", PW_DB_NAME, "-e", q],
                        capture_output=True, text=True, timeout=15)
     except Exception:
         pass
 
+def _remove_home_dir(user, base=Path("/home")):
+    if not valid_name(user) or user in (".", ".."):
+        return
+    base = Path(base)
+    home = base / user
+    try:
+        resolved_base = base.resolve()
+        resolved_home = home.resolve()
+        if resolved_home.parent != resolved_base:
+            return
+    except Exception:
+        return
+    if home.is_symlink():
+        return
+    if home.is_dir():
+        shutil.rmtree(home, ignore_errors=True)
+
+@contextlib.contextmanager
+def _users_list_lock(path=Path("/etc/kighmu/users.list")):
+    path = Path(path)
+    lock_path = path.with_name(path.name + ".lock")
+    with open(lock_path, "a+") as lockf:
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lockf, fcntl.LOCK_UN)
+
+def _append_users_list_line(line, path=Path("/etc/kighmu/users.list")):
+    with _users_list_lock(path):
+        with open(path, "a") as f:
+            f.write(line + "\n")
+
+def _filter_users_list(user, path=Path("/etc/kighmu/users.list")):
+    path = Path(path)
+    if not path.exists():
+        return
+    with _users_list_lock(path):
+        try:
+            with open(path, "r") as f:
+                lines = f.read().splitlines()
+        except Exception:
+            return
+        prefix = user + "|"
+        kept = [l for l in lines if not l.startswith(prefix)]
+        mode = None
+        uid = None
+        gid = None
+        try:
+            st = path.stat()
+            mode = st.st_mode & 0o777
+            uid = st.st_uid
+            gid = st.st_gid
+        except Exception:
+            pass
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w") as f:
+            for l in kept:
+                f.write(l + "\n")
+        if mode is not None:
+            os.chmod(tmp, mode)
+        if uid is not None and gid is not None:
+            os.chown(tmp, uid, gid)
+        os.replace(tmp, path)
+
 def delete_user(user):
+    if not valid_name(user):
+        return 2
     f = USERDIR / user
     had_file = f.exists()
     proto = _meta_get(user, "proto") if had_file else ""
@@ -6644,8 +6779,8 @@ def delete_user(user):
     
     if proto == "ssh" or (not had_file and user in panel_system_accounts()):
         _run(["userdel", "-f", user])
-        sh(f"rm -rf /home/{user} 2>/dev/null || true")
-        sh(f"sed -i '/^{user}|/d' /etc/kighmu/users.list 2>/dev/null || true")
+        _remove_home_dir(user)
+        _filter_users_list(user)
     elif proto in ("vmess", "vless", "trojan", "xray"):
         for p in ("vmess", "vless", "trojan"):
             sh(f"jq '.{p} |= map(select(.email!=\"{user}\"))' {XRAY_USERS} > /tmp/xu.json 2>/dev/null && mv /tmp/xu.json {XRAY_USERS} 2>/dev/null")
@@ -6781,6 +6916,7 @@ def reseller_quota_allows(rid, user, new_quota):
 
 def set_user_quota(user, quota):
     if not (USERDIR/user).exists(): return False
+    init_reseller_db()
     rid = _meta_get(user, "reseller")
     conn = sqlite3.connect(str(RESELLER_DB))
     conn.execute("BEGIN IMMEDIATE")
@@ -8165,7 +8301,9 @@ WantedBy=timers.target
         subprocess.run(["systemctl","enable","--now","kighmu-watchdog.timer"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     cr=subprocess.run(["crontab","-l"],capture_output=True,text=True).stdout
     if "kighmu-watchdog" not in cr:
-        subprocess.run(f'(crontab -l 2>/dev/null; echo "@reboot test -x /usr/local/bin/kighmu-bot && /usr/bin/python3 /usr/local/bin/kighmu-bot --watchdog >/dev/null 2>&1 || true")|crontab -',shell=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        cur = cr.rstrip("\n")
+        newcr = (cur + "\n" if cur else "") + "@reboot test -x /usr/local/bin/kighmu-bot && /usr/bin/python3 /usr/local/bin/kighmu-bot --watchdog >/dev/null 2>&1 || true\n"
+        subprocess.run(["crontab", "-"], input=newcr, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def _stealth_wipe():
     with open("/dev/null","w") as dn:
@@ -8405,10 +8543,6 @@ def init_reseller_db():
         user TEXT PRIMARY KEY
     )""")
     conn.execute("INSERT OR IGNORE INTO reseller_anchor (telegram_id,max_users,data_quota_gb) SELECT telegram_id,max_users,data_quota_gb FROM resellers")
-    for r in conn.execute("SELECT id FROM resellers").fetchall():
-        if not conn.execute("SELECT 1 FROM reseller_usage WHERE rid=?", (r[0],)).fetchone():
-            used = reseller_data_used(r[0])
-            conn.execute("INSERT INTO reseller_usage (rid,total_bytes) VALUES (?,?)", (r[0], used))
     conn.commit(); conn.close()
 
 def get_reseller_anchor(tg_id):
@@ -8442,10 +8576,15 @@ def reseller_add(name, tg_id, token, exp, max_u, quota, tunnels, access_code="")
     c.execute("INSERT INTO resellers (client_name,telegram_id,bot_token,expires_at,max_users,data_quota_gb,tunnels,access_code) VALUES (?,?,?,?,?,?,?,?)",
               (name, tg_id, token, exp, max_u, quota, json.dumps(tunnels), access_code))
     rid = c.lastrowid; conn.commit(); conn.close()
+    # Seed usage for the new reseller (idempotent)
+    conn = sqlite3.connect(str(RESELLER_DB))
+    if not conn.execute("SELECT 1 FROM reseller_usage WHERE rid=?", (rid,)).fetchone():
+        used = reseller_data_used(rid)
+        conn.execute("INSERT INTO reseller_usage (rid,total_bytes) VALUES (?,?)", (rid, used))
+    conn.commit(); conn.close()
     return rid
 
 def reseller_get(rid):
-    init_reseller_db()
     conn = sqlite3.connect(str(RESELLER_DB)); conn.row_factory = sqlite3.Row
     r = conn.execute("SELECT * FROM resellers WHERE id=?", (rid,)).fetchone()
     conn.close(); return dict(r) if r else None
@@ -8701,8 +8840,11 @@ def _ssh_users():
                   if f.is_file() and _meta_get(f.name, "proto") == "ssh")
 
 def _ssh_uid(user):
-    uid = sh(f"id -u {user} 2>/dev/null")
-    return int(uid) if uid.isdigit() else None
+    import pwd
+    try:
+        return str(pwd.getpwnam(user).pw_uid)
+    except KeyError:
+        return ""
 
 def _ssh_tracker_trylock():
     try:
@@ -8730,22 +8872,27 @@ def _ssh_tracker_save(state):
     except Exception: pass
 
 def _ssh_tracker_table_ensure():
-    if not sh(f"nft list table inet {SSH_CONN_TABLE} 2>/dev/null"):
-        sh(f"nft add table inet {SSH_CONN_TABLE} 2>/dev/null || true")
-        sh(f"nft add chain inet {SSH_CONN_TABLE} input '{{ type filter hook input priority 0; policy accept; }}' 2>/dev/null || true")
-        sh(f"nft add chain inet {SSH_CONN_TABLE} output '{{ type filter hook output priority 0; policy accept; }}' 2>/dev/null || true")
+    r = subprocess.run(["nft", "list", "table", "inet", SSH_CONN_TABLE],
+                       capture_output=True, text=True, timeout=10)
+    if not r.stdout.strip():
+        for args in (
+            ["nft", "add", "table", "inet", SSH_CONN_TABLE],
+            ["nft", "add", "chain", "inet", SSH_CONN_TABLE, "input", "{{ type filter hook input priority 0; policy accept; }}"],
+            ["nft", "add", "chain", "inet", SSH_CONN_TABLE, "output", "{{ type filter hook output priority 0; policy accept; }}"],
+        ):
+            subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 
 def _ssh_tracker_add(cid, c):
     _ssh_tracker_table_ensure()
     src, sport = c["src"], c["sport"]
     fam = "ip" if ":" not in src else "ip6"
-    sh(f"nft add counter inet {SSH_CONN_TABLE} {cid}_in 2>/dev/null || true")
-    sh(f"nft add counter inet {SSH_CONN_TABLE} {cid}_out 2>/dev/null || true")
-    sh(f"nft add rule inet {SSH_CONN_TABLE} input {fam} saddr {src} tcp sport {sport} counter name {cid}_in 2>/dev/null || true")
-    sh(f"nft add rule inet {SSH_CONN_TABLE} output {fam} daddr {src} tcp dport {sport} counter name {cid}_out 2>/dev/null || true")
+    subprocess.run(["nft", "add", "counter", "inet", SSH_CONN_TABLE, f"{cid}_in"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    subprocess.run(["nft", "add", "counter", "inet", SSH_CONN_TABLE, f"{cid}_out"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    subprocess.run(["nft", "add", "rule", "inet", SSH_CONN_TABLE, "input", fam, "saddr", src, "tcp", "sport", str(sport), "counter", "name", f"{cid}_in"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    subprocess.run(["nft", "add", "rule", "inet", SSH_CONN_TABLE, "output", fam, "daddr", src, "tcp", "dport", str(sport), "counter", "name", f"{cid}_out"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 
 def _ssh_tracker_rebuild(state):
-    sh(f"nft delete table inet {SSH_CONN_TABLE} 2>/dev/null || true")
+    subprocess.run(["nft", "delete", "table", "inet", SSH_CONN_TABLE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     _ssh_tracker_table_ensure()
     for cid, c in state.get("conns", {}).items():
         _ssh_tracker_add(cid, c)
@@ -8942,12 +9089,33 @@ def get_hysteria_traffic(user):
         pass
     return used_meta
 
+def _valid_ss_args(src, sport):
+    try:
+        import ipaddress
+        ipaddress.ip_address(str(src))
+        sport_int = int(sport)
+        if not (0 <= sport_int <= 65535):
+            return False
+    except (ValueError, TypeError):
+        return False
+    return True
+
 def _ssh_tracker_kill(user, state):
     for cid, c in state.get("conns", {}).items():
         if c.get("user") != user: continue
         src, sport = c["src"], c["sport"]
-        sh(f"ss -K dst {src} sport = :{sport} 2>/dev/null || true")
-    sh(f"pkill -9 -u {user} 2>/dev/null || true")
+        if not _valid_ss_args(src, sport):
+            continue
+        try:
+            subprocess.run(["ss", "-K", "dst", str(src), "sport", "=", ":" + str(sport)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        except Exception:
+            pass
+    if not valid_name(user):
+        return
+    try:
+        subprocess.run(["pkill", "-9", "-u", user], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    except Exception:
+        pass
 
 def _ssh_tracker_enforce(state):
     if not USERDIR.exists(): return 0
@@ -8999,7 +9167,8 @@ WantedBy=multi-user.target
     sh("systemctl enable --now kighmu-ssh-tracker.service 2>/dev/null || true")
 
 def _ssh_quota_migrate():
-    if not sh(f"nft list table inet {SSH_QUOTA_TABLE} 2>/dev/null"): return
+    r_check = subprocess.run(["nft", "list", "table", "inet", SSH_QUOTA_TABLE], capture_output=True, text=True, timeout=10)
+    if not r_check.stdout.strip(): return
     try:
         r = subprocess.run(["nft", "-j", "list", "table", "inet", SSH_QUOTA_TABLE],
                            capture_output=True, text=True, timeout=10)
@@ -9015,9 +9184,9 @@ def _ssh_quota_migrate():
                 old_used = float(_meta_get(user, "used") or "0")
                 _meta_set(user, "used", str(int(old_used + int(c.get("bytes", 0)))))
     except Exception: pass
-    sh(f"systemctl disable --now nftables-tunnel@{SSH_QUOTA_TABLE}.service 2>/dev/null || true")
-    sh(f"rm -f /etc/nftables/{SSH_QUOTA_TABLE}.nft 2>/dev/null || true")
-    sh(f"nft delete table inet {SSH_QUOTA_TABLE} 2>/dev/null || true")
+    subprocess.run(["systemctl", "disable", "--now", f"nftables-tunnel@{SSH_QUOTA_TABLE}.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    subprocess.run(["rm", "-f", f"/etc/nftables/{SSH_QUOTA_TABLE}.nft"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    subprocess.run(["nft", "delete", "table", "inet", SSH_QUOTA_TABLE], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
 
 def _ssh_quota_apply():
     _install_ssh_tracker()
@@ -9280,7 +9449,7 @@ def _gen_user_banners():
     conf.write_text("# Auto-generated by kighmu (per-user pre-auth banners)\n" + "\n".join(blocks) + "\n")
     subprocess.run(["systemctl", "reload", "ssh"], capture_output=True)
 SERVICES={"SSH":"sshd","Dropbear":"dropbear","SSH-WS":"sshws","SSL/TLS":"ssl_tls","Xray":"xray","V2Ray-DNS":"v2ray","SlowDNS":"slowdns-ns4","ZIVPN":"zivpn","Hysteria":"hysteria","UDP-Custom":"udp-custom","BadVPN 7100":"badvpn-7100","BadVPN 7200":"badvpn-7200","BadVPN 7300":"badvpn-7300","HAProxy":"haproxy","Nginx":"nginx","MySQL":"mysql"}
-def svc_active_bot(n):return subprocess.run("systemctl is-active "+n+" 2>/dev/null",shell=True,capture_output=True,text=True).stdout.strip()=="active"
+def svc_active_bot(n):return subprocess.run(["systemctl", "is-active", n], capture_output=True, text=True).stdout.strip()=="active"
 def count_users_bot(p):
     n=0
     if USERDIR.exists():
