@@ -8362,6 +8362,11 @@ def init_reseller_db():
         rid INTEGER PRIMARY KEY,
         total_bytes REAL NOT NULL DEFAULT 0.0
     )""")
+    conn.execute("INSERT OR IGNORE INTO reseller_anchor (client_name,max_users,data_quota_gb) SELECT client_name,max_users,data_quota_gb FROM resellers")
+    for r in conn.execute("SELECT id FROM resellers").fetchall():
+        if not conn.execute("SELECT 1 FROM reseller_usage WHERE rid=?", (r[0],)).fetchone():
+            used = reseller_data_used(r[0])
+            conn.execute("INSERT INTO reseller_usage (rid,total_bytes) VALUES (?,?)", (r[0], used))
     conn.commit(); conn.close()
 
 def get_reseller_anchor(name):
