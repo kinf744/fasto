@@ -6639,6 +6639,7 @@ def delete_user(user):
     _del_pw = (_meta_get(user, "pass") or "").strip() if had_file else ""
     if not _del_pw:
         _del_pw = _orphan_pw
+    record_deleted_user_usage(user)
     f.unlink(missing_ok=True)
     
     if proto == "ssh" or (not had_file and user in panel_system_accounts()):
@@ -8352,10 +8353,42 @@ def init_reseller_db():
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         active INTEGER NOT NULL DEFAULT 1
     )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS reseller_anchor (
+        client_name TEXT PRIMARY KEY,
+        max_users INTEGER NOT NULL,
+        data_quota_gb REAL NOT NULL
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS reseller_usage (
+        rid INTEGER PRIMARY KEY,
+        total_bytes REAL NOT NULL DEFAULT 0.0
+    )""")
     conn.commit(); conn.close()
+
+def get_reseller_anchor(name):
+    init_reseller_db()
+    conn = sqlite3.connect(str(RESELLER_DB)); conn.row_factory = sqlite3.Row
+    r = conn.execute("SELECT max_users,data_quota_gb FROM reseller_anchor WHERE client_name=?", (name,)).fetchone()
+    conn.close()
+    return dict(r) if r else None
+
+def record_deleted_user_usage(user):
+    rid = _meta_get(user, "reseller")
+    if not rid:
+        return
+    used = _user_used_bytes(user)
+    if used:
+        init_reseller_db()
+        conn = sqlite3.connect(str(RESELLER_DB))
+        conn.execute("""INSERT INTO reseller_usage (rid,total_bytes) VALUES (?,?)
+                        ON CONFLICT(rid) DO UPDATE SET total_bytes=total_bytes+excluded.total_bytes""", (int(rid), used))
+        conn.commit(); conn.close()
 
 def reseller_add(name, tg_id, token, exp, max_u, quota, tunnels, access_code=""):
     init_reseller_db()
+    anc = get_reseller_anchor(name)
+    if anc is not None:
+        max_u = anc["max_users"]
+        quota = anc["data_quota_gb"]
     conn = sqlite3.connect(str(RESELLER_DB))
     c = conn.cursor()
     c.execute("INSERT INTO resellers (client_name,telegram_id,bot_token,expires_at,max_users,data_quota_gb,tunnels,access_code) VALUES (?,?,?,?,?,?,?,?)",
@@ -8384,6 +8417,10 @@ def reseller_list():
 def reseller_delete(rid):
     init_reseller_db()
     conn = sqlite3.connect(str(RESELLER_DB))
+    r = conn.execute("SELECT client_name,max_users,data_quota_gb FROM resellers WHERE id=?", (rid,)).fetchone()
+    if r:
+        conn.execute("INSERT OR REPLACE INTO reseller_anchor (client_name,max_users,data_quota_gb) VALUES (?,?,?)",
+                      (r[0], r[1], r[2]))
     conn.execute("DELETE FROM resellers WHERE id=?", (rid,))
     conn.commit(); conn.close()
 
@@ -9990,6 +10027,13 @@ Expired resellers auto-deactivated daily by cron.
             if not r:await reply_cls(update,ctx,"❌ Reseller not found." ,reply_markup=back_kb("resellers"));return
             used_gb=reseller_data_used(rid)/(1024**3)
             floor=max(r["data_quota_gb"], used_gb)
+            try:
+                hconn=sqlite3.connect(str(RESELLER_DB))
+                hrow=hconn.execute("SELECT total_bytes FROM reseller_usage WHERE rid=?", (rid,)).fetchone()
+                hconn.close()
+                if hrow:
+                    floor=max(floor, hrow[0]/(1024**3))
+            except: pass
             if float(text)<floor:await reply_cls(update,ctx,f"❌ data quota cannot be reduced below `{floor:.2f} GB`.",reply_markup=back_kb("resellers"));return
             conn=sqlite3.connect(str(RESELLER_DB))
             conn.execute("UPDATE resellers SET data_quota_gb=? WHERE id=?",(float(text),rid))
