@@ -9975,19 +9975,26 @@ Expired resellers auto-deactivated daily by cron.
         elif step=="edit_maxu":
             if not text.isdigit()or int(text)<1:await reply_cls(update,ctx,"❌ Enter a positive number:");return
             rid=ctx.user_data.get("edit_rid",0);init_reseller_db()
+            r=reseller_get(rid)
+            if not r:await reply_cls(update,ctx,"❌ Reseller not found." ,reply_markup=back_kb("resellers"));return
+            floor=max(r["max_users"], reseller_user_count(rid))
+            if int(text)<floor:await reply_cls(update,ctx,f"❌ max users cannot be reduced below `{floor}` (current limit and/or account count).",reply_markup=back_kb("resellers"));return
             conn=sqlite3.connect(str(RESELLER_DB))
             conn.execute("UPDATE resellers SET max_users=? WHERE id=?",(int(text),rid))
             conn.commit();conn.close()
-            r=reseller_get(rid);await reply_cls(update,ctx,f"✅ `{r['client_name']}` max users → `{text}`",reply_markup=back_kb("resellers"),parse_mode="Markdown")
-            ctx.user_data.clear()
+            r=reseller_get(rid);await reply_cls(update,ctx,f"✅ `{r['client_name']}` max users → `{text}`",reply_markup=back_kb("resellers"));ctx.user_data.clear()
         elif step=="edit_quota":
             if not re.match(r'^[0-9]+\.?[0-9]*$',text):await reply_cls(update,ctx,"❌ Invalid number:");return
             rid=ctx.user_data.get("edit_rid",0);init_reseller_db()
+            r=reseller_get(rid)
+            if not r:await reply_cls(update,ctx,"❌ Reseller not found." ,reply_markup=back_kb("resellers"));return
+            used_gb=reseller_data_used(rid)/(1024**3)
+            floor=max(r["data_quota_gb"], used_gb)
+            if float(text)<floor:await reply_cls(update,ctx,f"❌ data quota cannot be reduced below `{floor:.2f} GB`.",reply_markup=back_kb("resellers"));return
             conn=sqlite3.connect(str(RESELLER_DB))
             conn.execute("UPDATE resellers SET data_quota_gb=? WHERE id=?",(float(text),rid))
             conn.commit();conn.close()
-            r=reseller_get(rid);await reply_cls(update,ctx,f"✅ `{r['client_name']}` quota → `{text} GB`",reply_markup=back_kb("resellers"),parse_mode="Markdown")
-            ctx.user_data.clear()
+            r=reseller_get(rid);await reply_cls(update,ctx,f"✅ `{r['client_name']}` quota → `{text} GB`",reply_markup=back_kb("resellers"));ctx.user_data.clear()
         elif step=="extend_reseller":
             if not text.isdigit()or int(text)<1:await reply_cls(update,ctx,"❌ Enter a positive number of days:");return
             rid=ctx.user_data.get("extend_rid",0)
