@@ -6756,8 +6756,39 @@ def renew_user(user, days, quota=None):
     _panel_db_sync_client(user, exp=exp, quota=quota, unblock_quota=(quota is not None))
     return 0
 
+def _reseller_user_names(rid):
+    if not USERDIR.exists(): return []
+    return [f.name for f in USERDIR.iterdir() if f.is_file() and _meta_get(f.name, "reseller") == str(rid)]
+
+def reseller_quota_allows(rid, user, new_quota):
+    if new_quota is None or float(new_quota) <= 0:
+        return True
+    r = reseller_get(rid)
+    if not r:
+        return False
+    total = 0.0
+    for u in _reseller_user_names(rid):
+        if u == user:
+            q = float(new_quota)
+        else:
+            q = float(_meta_get(u, "quota") or "0")
+        if q > 0:
+            total += q
+    if user is None:
+        # For a new user, add its quota to the existing total
+        total += float(new_quota)
+    return total <= r["data_quota_gb"] + 1e-9
+
 def set_user_quota(user, quota):
     if not (USERDIR/user).exists(): return False
+    rid = _meta_get(user, "reseller")
+    if rid:
+        try:
+            q = float(quota) if quota not in (None, "", "0") else 0.0
+        except (TypeError, ValueError):
+            return False
+        if not reseller_quota_allows(int(rid), user, q):
+            return False
     _meta_set(user, "quota", str(quota))
     _panel_db_sync_client(user, quota=str(quota), unblock_quota=True)
     proto=_meta_get(user,"proto")
@@ -10491,6 +10522,9 @@ if BOT_AVAILABLE:
         tl=json.loads(r["tunnels"])
         if proto not in tl and rp not in tl:await update.message.reply_text(f"❌ Tunnel not allowed.");ctx.user_data.clear();return
         exp=exp_in_days(int(days))
+        if quota and not reseller_quota_allows(rid, None, float(quota)):
+            await update.message.reply_text("❌ Quota exceeds reseller data_quota_gb.",reply_markup=back_kb("users"),parse_mode="Markdown")
+            ctx.user_data.clear();return
         rc=create_user(rp,user,int(days),pwd,"1",quota)
         if rc!=0:
             msgs={1:"Invalid username",2:"Username déjà utilisé",4:"Password déjà utilisé OU déjà attribué par le passé (registre à vie zivpn)"}
