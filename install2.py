@@ -6782,36 +6782,44 @@ def reseller_quota_allows(rid, user, new_quota):
 def set_user_quota(user, quota):
     if not (USERDIR/user).exists(): return False
     rid = _meta_get(user, "reseller")
-    if rid:
-        try:
-            q = float(quota) if quota not in (None, "", "0") else 0.0
-        except (TypeError, ValueError):
-            return False
-        if not reseller_quota_allows(int(rid), user, q):
-            return False
-    _meta_set(user, "quota", str(quota))
-    _panel_db_sync_client(user, quota=str(quota), unblock_quota=True)
-    proto=_meta_get(user,"proto")
-    if proto in ("vmess","vless","trojan","xray"):
-        if _meta_get(user,"quota_hit")=="1":
-            _meta_set(user,"quota_hit","0"); _meta_set(user,"locked","0")
-        xray_build_config()
-    elif proto=="v2raydns":
-        if _meta_get(user,"quota_hit")=="1":
-            _meta_set(user,"quota_hit","0"); _meta_set(user,"locked","0")
-        v2raydns_apply()
-    elif proto=="ssh":
-        if _meta_get(user,"quota_hit")=="1":
-            _meta_set(user,"quota_hit","0")
-            unlock_user(user)
-        _ssh_quota_apply()
-    elif proto in ("zivpn","hysteria"):
-        if _meta_get(user,"quota_hit")=="1":
-            _meta_set(user,"quota_hit","0"); _meta_set(user,"locked","0")
-        if proto=="zivpn":
-            _zivpn_quarantine_remove(user)
-            zivpn_apply()
-        else: hysteria_apply()
+    conn = sqlite3.connect(str(RESELLER_DB))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if rid:
+            try:
+                q = float(quota) if quota not in (None, "", "0") else 0.0
+            except (TypeError, ValueError):
+                conn.rollback(); return False
+            if not reseller_quota_allows(int(rid), user, q):
+                conn.rollback(); return False
+        _meta_set(user, "quota", str(quota))
+        _panel_db_sync_client(user, quota=str(quota), unblock_quota=True)
+        proto=_meta_get(user,"proto")
+        if proto in ("vmess","vless","trojan","xray"):
+            if _meta_get(user,"quota_hit")=="1":
+                _meta_set(user,"quota_hit","0"); _meta_set(user,"locked","0")
+            xray_build_config()
+        elif proto=="v2raydns":
+            if _meta_get(user,"quota_hit")=="1":
+                _meta_set(user,"quota_hit","0"); _meta_set(user,"locked","0")
+            v2raydns_apply()
+        elif proto=="ssh":
+            if _meta_get(user,"quota_hit")=="1":
+                _meta_set(user,"quota_hit","0")
+                unlock_user(user)
+            _ssh_quota_apply()
+        elif proto in ("zivpn","hysteria"):
+            if _meta_get(user,"quota_hit")=="1":
+                _meta_set(user,"quota_hit","0"); _meta_set(user,"locked","0")
+            if proto=="zivpn":
+                _zivpn_quarantine_remove(user)
+                zivpn_apply()
+            else: hysteria_apply()
+        conn.commit()
+    except:
+        conn.rollback(); raise
+    finally:
+        conn.close()
     return True
 
 def lock_user(user):
@@ -10508,6 +10516,28 @@ if BOT_AVAILABLE:
                 await update.message.reply_text(f"❌ Failed to set quota for `{user}`.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back",callback_data="r_users")]]),parse_mode="Markdown")
             ctx.user_data.clear()
 
+def create_reseller_user_transaction(rid, rp, user, days, pwd, limit, quota):
+    conn = sqlite3.connect(str(RESELLER_DB))
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        r = reseller_get(rid)
+        if not r:
+            conn.rollback(); return False
+        uc = reseller_user_count(rid)
+        if uc >= r["max_users"]:
+            conn.rollback(); return False
+        if quota and not reseller_quota_allows(rid, None, float(quota)):
+            conn.rollback(); return False
+        rc = create_user(rp, user, int(days), pwd, limit, quota)
+        if rc != 0:
+            conn.rollback(); return False
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback(); raise
+    finally:
+        conn.close()
+
     async def do_create_reseller(update,ctx,rid):
         r=reseller_get(rid)
         if not r:await update.message.reply_text("❌ Reseller disabled.");return
@@ -10522,13 +10552,8 @@ if BOT_AVAILABLE:
         tl=json.loads(r["tunnels"])
         if proto not in tl and rp not in tl:await update.message.reply_text(f"❌ Tunnel not allowed.");ctx.user_data.clear();return
         exp=exp_in_days(int(days))
-        if quota and not reseller_quota_allows(rid, None, float(quota)):
-            await update.message.reply_text("❌ Quota exceeds reseller data_quota_gb.",reply_markup=back_kb("users"),parse_mode="Markdown")
-            ctx.user_data.clear();return
-        rc=create_user(rp,user,int(days),pwd,"1",quota)
-        if rc!=0:
-            msgs={1:"Invalid username",2:"Username déjà utilisé",4:"Password déjà utilisé OU déjà attribué par le passé (registre à vie zivpn)"}
-            await update.message.reply_text(f"❌ {msgs.get(rc,'Error')}.",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Back",callback_data="r_users")]]))
+        if not create_reseller_user_transaction(rid, rp, user, int(days), pwd, "1", quota):
+            await update.message.reply_text("❌ Cannot create user due to quota or user limit.",reply_markup=back_kb("users"),parse_mode="Markdown")
             ctx.user_data.clear();return
         _meta_set(user,"reseller",str(rid))
         apw=_meta_get(user,"pass")or pwd;uuid=_meta_get(user,"uuid")or""
