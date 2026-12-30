@@ -3792,6 +3792,10 @@ def install_dtunnel_tunnels():
 def uninstall_dtunnel_tunnels():
     sh("systemctl stop sshpanel 2>/dev/null || true")
     sh("systemctl disable sshpanel 2>/dev/null || true")
+    for _p in (81, 8180, 7443, 990):
+        sh(f"ufw delete allow {_p}/tcp 2>/dev/null || true")
+    for _uf in ("/etc/systemd/system/sshpanel.service", "/run/systemd/system/sshpanel.service"):
+        sh(f"rm -f {_uf} 2>/dev/null || true")
     sh(f"rm -rf {DTUNNEL_INSTALL_DIR} 2>/dev/null || true")
     print(f" {C['GREEN']}✔ DragonCoreSSH désinstallé.{C['RST']}")
 
